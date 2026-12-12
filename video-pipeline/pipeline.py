@@ -23,8 +23,10 @@ import wave
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-SENTENCE_END = tuple("。！？!?」")
-CLAUSE_END = tuple("、，,")
+# Hugging Face のモデル取得を通常のHTTPで行う（xet経由の取得は閉じたネットワークで失敗しやすい）。import より前に設定する
+os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
+SENTENCE_END = tuple("。！？!?」.")
+CLAUSE_END = tuple("、，,;:")
 
 
 def ts(sec: float) -> str:
@@ -53,34 +55,86 @@ def load_scenes(work: Path) -> dict:
 
 
 # ---------------------------------------------------------------- tts
-def cmd_tts(a):
-    """試作用。pyopenjtalk で台本を読み上げて work/voice.wav を作る。"""
+def script_lines(text: str):
+    """台本を読み上げ単位（1行＝1文程度）に分ける。空行は無視。"""
+    text = text.replace("。", "。\n")
+    return [l.strip() for l in text.splitlines() if l.strip() and not l.lstrip().startswith("#")]
+
+
+def write_wav(path: Path, audio, sr: int):
+    import numpy as np
+    audio = np.asarray(audio, dtype=np.float64)
+    audio = np.clip(audio / max(1e-9, np.abs(audio).max()) * 30000, -32768, 32767).astype(np.int16)
+    with wave.open(str(path), "wb") as w:
+        w.setnchannels(1); w.setsampwidth(2); w.setframerate(sr); w.writeframes(audio.tobytes())
+    return len(audio) / sr
+
+
+def tts_openjtalk(lines, a):
     import numpy as np
     import pyopenjtalk
-
-    work = Path(a.work)
-    work.mkdir(parents=True, exist_ok=True)
-    text = Path(a.script).read_text(encoding="utf-8")
-    lines = [l.strip() for l in text.replace("。", "。\n").splitlines() if l.strip()]
-    sr = 48000
-    pause = np.zeros(int(sr * 0.35), dtype=np.float64)
-    chunks = []
+    sr, chunks = 48000, []
     for line in lines:
         x, sr = pyopenjtalk.tts(line, speed=a.speed)
-        chunks += [x, pause]
-    audio = np.concatenate(chunks)
-    audio = np.clip(audio / max(1.0, np.abs(audio).max()) * 30000, -32768, 32767).astype(np.int16)
+        chunks += [x, np.zeros(int(sr * 0.35))]
+    return np.concatenate(chunks), sr
+
+
+def tts_piper(lines, a):
+    """確認用の英語合成音声（オフライン）。声のモデルは Hugging Face から1回だけ取得する。"""
+    import numpy as np
+    from huggingface_hub import hf_hub_download
+    from piper import PiperVoice
+    lang, rest = a.voice.split("-", 1)
+    sub = f"{lang.split('_')[0]}/{lang}/{rest.rsplit('-', 1)[0]}/{rest.rsplit('-', 1)[1]}"
+    onnx = hf_hub_download("rhasspy/piper-voices", f"{sub}/{a.voice}.onnx")
+    hf_hub_download("rhasspy/piper-voices", f"{sub}/{a.voice}.onnx.json")
+    voice = PiperVoice.load(onnx)
+    sr, chunks = voice.config.sample_rate, []
+    for line in lines:
+        pcm = b"".join(c.audio_int16_bytes for c in voice.synthesize(line))
+        chunks += [np.frombuffer(pcm, dtype=np.int16).astype(np.float64), np.zeros(int(sr * 0.35))]
+    return np.concatenate(chunks), sr
+
+
+def tts_elevenlabs(lines, a):
+    """ElevenLabs。APIキーは環境のネットワーク設定（api.elevenlabs.io の xi-api-key）から自動で付く。
+    手元で使うときは ELEVENLABS_API_KEY を設定する。"""
+    import io
+    import urllib.request
+    import numpy as np
+    key = os.environ.get("ELEVENLABS_API_KEY", "set-by-proxy")
+    url = f"https://api.elevenlabs.io/v1/text-to-speech/{a.voice}?output_format=pcm_24000"
+    # 全文を1回で読ませると抑揚が自然につながる。前後の文脈も渡せるが、試作では全文一括にする
+    body = json.dumps({"text": "\n".join(lines), "model_id": a.model,
+                       "voice_settings": {"stability": 0.5, "similarity_boost": 0.75}}).encode()
+    req = urllib.request.Request(url, data=body, method="POST",
+                                 headers={"xi-api-key": key, "Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=600) as r:
+            pcm = r.read()
+    except urllib.error.HTTPError as e:
+        sys.exit(f"ElevenLabs がエラーを返しました（{e.code}）：{e.read()[:300].decode(errors='ignore')}")
+    return np.frombuffer(pcm, dtype=np.int16).astype(np.float64), 24000
+
+
+TTS = {"openjtalk": tts_openjtalk, "piper": tts_piper, "elevenlabs": tts_elevenlabs}
+TTS_DEFAULT_VOICE = {"openjtalk": "", "piper": "en_US-ryan-high", "elevenlabs": "JBFqnCBsd6RMkjVDRZzb"}
+
+
+def cmd_tts(a):
+    """台本を読み上げて work/voice.wav を作る。本番は自分の録音か elevenlabs、確認用は openjtalk / piper。"""
+    work = Path(a.work)
+    work.mkdir(parents=True, exist_ok=True)
+    lines = script_lines(Path(a.script).read_text(encoding="utf-8"))
+    a.voice = a.voice or TTS_DEFAULT_VOICE[a.engine]
+    audio, sr = TTS[a.engine](lines, a)
     out = work / "voice.wav"
-    with wave.open(str(out), "wb") as w:
-        w.setnchannels(1)
-        w.setsampwidth(2)
-        w.setframerate(sr)
-        w.writeframes(audio.tobytes())
-    print(f"{out}  {len(audio) / sr:.1f}秒")
+    print(f"{out}  {write_wav(out, audio, sr):.1f}秒（{a.engine}）")
 
 
 # ---------------------------------------------------------------- transcribe
-def align_to_script(words, script: str):
+def align_to_script(words, script: str, language: str = "ja"):
     """Whisperの単語時刻を台本の文字に写す。返り値は (開始, 終了, 台本の文字列) の並び。
 
     聞き間違い（例：ビフォーアフター→ミフォアフター）があっても、
@@ -88,7 +142,10 @@ def align_to_script(words, script: str):
     """
     import difflib
 
-    S = "".join(script.split())  # 改行・空白を除いた台本
+    # 日本語は行をそのままつなぎ、英語などは行の間に空白を入れる
+    orig = ("" if language in ("ja", "zh") else " ").join(script_lines(script))
+    pos = [i for i, ch in enumerate(orig) if not ch.isspace()]  # 照合は空白を除いた文字で行う
+    S = "".join(orig[i] for i in pos)
     W, owner = "", []
     for i, w in enumerate(words):
         t = "".join(w.word.split())
@@ -113,10 +170,14 @@ def align_to_script(words, script: str):
                 s2w[i] = round(prev[1] + (nxt[1] - prev[1]) * (i - prev[0]) / (nxt[0] - prev[0]))
         s2w[i] = min(max(s2w[i], 0), len(owner) - 1)
     # 台本の文字を、対応するWhisper単語ごとにまとめる
-    out = []
-    for i, ch in enumerate(S):
-        wi = owner[s2w[i]]
-        if out and out[-1][3] >= wi and not out[-1][2].endswith(SENTENCE_END + CLAUSE_END):
+    out, k = [], 0
+    for j, ch in enumerate(orig):
+        if ch.isspace():  # 空白は直前のかたまりに付けて残す（英語の単語間）
+            if out:
+                out[-1][2] += ch
+            continue
+        wi = owner[s2w[k]]; k += 1
+        if out and out[-1][3] >= wi and not out[-1][2].rstrip().endswith(SENTENCE_END + CLAUSE_END):
             out[-1][2] += ch
         else:
             out.append([words[wi].start, words[wi].end, ch, wi])
@@ -136,7 +197,6 @@ def cmd_transcribe(a):
     import numpy as np
     from faster_whisper import WhisperModel
 
-    os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
     work = Path(a.work)
     work.mkdir(parents=True, exist_ok=True)
     src = Path(a.audio)
@@ -160,7 +220,7 @@ def cmd_transcribe(a):
     # 台本があれば、文字はすべて台本から取る（Whisperは時刻合わせにだけ使う）
     script = Path(a.script).read_text(encoding="utf-8") if a.script else None
     if script:
-        words = align_to_script(words, script)
+        words = align_to_script(words, script, a.language)
     else:
         words = [(w.start, w.end, w.word) for w in words]
 
@@ -213,6 +273,9 @@ def cmd_brief(a):
     data = load_scenes(work)
     master = (HERE / "MASTER_PROMPT.md").read_text(encoding="utf-8")
     rows = [f"- {s['file']}.svg  （{s['start']:.1f}〜{s['end']:.1f}秒）  {s['text']}" for s in data["scenes"]]
+    if data.get("language") != "ja":
+        master += ("\n\n## この動画の言語\n\n視聴者は日本語が読めない。画像内の文字（看板・吹き出し・ラベル）はすべて英語にする。"
+                   "日本の制度名など、日本語を見せたい場合だけ英語に添えて小さく入れてよい。")
     body = f"{master}\n\n## 今回のシーン一覧（{len(rows)}枚）\n\n保存先：{(work / 'svg').resolve()}/\n\n" + "\n".join(rows) + "\n"
     (work / "brief.md").write_text(body, encoding="utf-8")
     (work / "svg").mkdir(exist_ok=True)
@@ -259,7 +322,8 @@ def cmd_render(a):
     vf = "scale=1920:1080:force_original_aspect_ratio=decrease,pad=1920:1080:(ow-iw)/2:(oh-ih)/2:white,fps=30,format=yuv420p"
     if a.subs:
         srt = (work / "subs.srt").resolve()
-        style = ("FontName=IPAGothic,FontSize=16,PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,"
+        font = "IPAGothic" if data.get("language") == "ja" else "DejaVu Sans"
+        style = (f"FontName={font},FontSize=16,PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,"
                  "BorderStyle=3,Outline=1,Shadow=0,MarginV=18")
         vf += f",subtitles='{srt}':force_style='{style}'"
     out = Path(a.out).resolve()
@@ -276,7 +340,11 @@ def main():
     sub = p.add_subparsers(dest="cmd", required=True)
 
     s = sub.add_parser("tts"); s.add_argument("script"); s.add_argument("work")
-    s.add_argument("--speed", type=float, default=1.05); s.set_defaults(f=cmd_tts)
+    s.add_argument("--engine", choices=list(TTS), default="openjtalk",
+                   help="openjtalk=日本語の確認用 / piper=英語の確認用 / elevenlabs=本番用")
+    s.add_argument("--voice", default="", help="piper の声の名前、または ElevenLabs の voice_id")
+    s.add_argument("--model", default="eleven_multilingual_v2", help="ElevenLabs のモデル")
+    s.add_argument("--speed", type=float, default=1.05, help="openjtalk の話す速さ"); s.set_defaults(f=cmd_tts)
 
     s = sub.add_parser("transcribe"); s.add_argument("audio"); s.add_argument("work")
     s.add_argument("--model", default="small"); s.add_argument("--language", default="ja")

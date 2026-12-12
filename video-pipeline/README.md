@@ -18,12 +18,13 @@
 ## 使い方
 
 ```bash
-# 1. 台本を書き、自分の声で読んで録音する（wav / m4a / mp3 どれでも可）
-#    録音がない段階で試すだけなら、合成音声で代用できる
-python3 pipeline.py tts 台本.txt work/
+# 1. ナレーションを用意する（自分の録音 wav / m4a / mp3 でも可）
+python3 pipeline.py tts 台本.txt work/ --engine elevenlabs --voice <voice_id>   # 本番用（APIキーが必要）
+python3 pipeline.py tts 台本.txt work/ --engine piper                          # 英語の確認用（無料・オフライン）
+python3 pipeline.py tts 台本.txt work/                                         # 日本語の確認用（openjtalk）
 
-# 2. 文字起こし → シーン分割（2〜6秒ごと、句読点の位置で区切る）
-python3 pipeline.py transcribe 録音.m4a work/ --script 台本.txt
+# 2. 文字起こし → シーン分割（2〜6秒ごと、句読点の位置で区切る）。英語は --language en
+python3 pipeline.py transcribe work/voice.wav work/ --script 台本.txt
 
 # 3. Claude Code への作画指示を書き出す
 python3 pipeline.py brief work/
@@ -44,6 +45,19 @@ python3 pipeline.py render work/ out.mp4 --subs
 - `subs.srt`：字幕
 - `brief.md`：作画指示
 - `svg/`、`png/`：画像（ファイル名は `s001_0000.00` のように、番号と開始秒）
+
+## ElevenLabs のAPIキー
+
+クラウド環境で使う場合は、環境の設定（Network access の network secrets）に、次の内容でキーを保存する。
+
+- ホスト：api.elevenlabs.io
+- ヘッダー：xi-api-key
+
+プロキシがキーを自動で付けるので、コードにキーは書かない。手元のPCで使う場合は、環境変数 ELEVENLABS_API_KEY に設定する。
+
+## エピソード
+
+- [episodes/ep01-medicines-you-cant-bring](episodes/ep01-medicines-you-cant-bring/)：日本に持ち込めない薬（台本・投稿用メタ情報・出典）
 
 ## 調整できるところ
 

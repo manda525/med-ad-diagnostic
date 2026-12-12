@@ -37,7 +37,7 @@ for (const f of files) {
   const html = `<!doctype html><html><head><meta charset="utf-8"><style>
       html,body{margin:0;background:#fff}
       #c{width:1920px;height:1080px;${wobble > 0 ? 'filter:url(#w);' : ''}}
-      svg text{font-family:"IPAGothic","Noto Sans CJK JP",sans-serif}
+      svg text{font-family:"Liberation Sans","DejaVu Sans","IPAGothic","Noto Sans CJK JP",sans-serif}
     </style></head><body>${filter}<div id="c">${svg}</div></body></html>`;
   await page.setContent(html, { waitUntil: 'load' });
   await page.screenshot({ path: join(pngDir, basename(f, '.svg') + '.png'), clip: { x: 0, y: 0, width: 1920, height: 1080 } });
