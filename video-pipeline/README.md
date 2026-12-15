@@ -58,6 +58,7 @@ python3 pipeline.py render work/ out.mp4 --subs
 ## エピソード
 
 - [episodes/ep01-medicines-you-cant-bring](episodes/ep01-medicines-you-cant-bring/)：日本に持ち込めない薬（台本・投稿用メタ情報・出典）
+- [episodes/ep02-glp1-pens-japan](episodes/ep02-glp1-pens-japan/)：マンジャロ・オゼンピックなどGLP-1の注射ペンを日本に持ち込むとき（台本・投稿用メタ情報・出典）
 
 ## 調整できるところ
 
