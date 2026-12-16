@@ -37,3 +37,9 @@ japanese drugstore, japan drugstore guide, japan medicine, buying medicine in ja
 - [ ] 指定濫用防止医薬品の「1箱しか売ってもらえないことがある」の言い方で問題ないか（数量の基準は令和8年2月13日の通知で確認）
 - [ ] 免税の最低購入額（税抜5,000円）と、旅行者に求められる手続きが観光庁の最新情報と合っているか
 - [ ] 特定の商品名を出していないこと
+- [ ] 音声は Microsoft Azure Speech の英語音声（en-US-AndrewNeural）。まさのクローン音声ではないため、投稿時の「改変または合成されたコンテンツ」は「はい」を選ぶのが無難
+
+## 素材
+- voice_azure.mp3：ナレーション（Azure Speech、en-US-AndrewNeural、118秒）。ElevenLabsの月間クレジットが尽きたため代替。クレジット回復後にまさの声で録り直す場合は、同じ台本で `el-tts` を実行して差し替える
+- captions.en.srt：英語字幕（台本に合わせた文字起こし）
+- thumbnail.jpg：サムネイル（1920x1080）
