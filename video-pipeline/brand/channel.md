@@ -1,13 +1,15 @@
-# チャンネル設定（案）
+# チャンネル設定
+
+決定：チャンネル名「Ask a Japanese Pharmacist」（2026-12-16）
 
 ## チャンネル名
 | 案 | ねらい |
 |---|---|
-| Ask a Japanese Pharmacist（推奨） | 「質問すれば薬剤師が答える」という役割が一目でわかる。検索語の pharmacist / Japan / Japanese を含む |
+| Ask a Japanese Pharmacist（決定） | 「質問すれば薬剤師が答える」という役割が一目でわかる。検索語の pharmacist / Japan / Japanese を含む |
 | Masa – Japan Pharmacist | 個人名で覚えてもらう。顔出しなしでも人格が立つ |
 | Pharmacist in Japan | 最も短く、検索に素直。同じ名前のチャンネルが既にある可能性が高い |
 
-- ハンドルの候補：@AskAJapanesePharmacist / @MasaJapanPharmacist（空いているかは開設時に確認）
+- ハンドルの候補（上から順に、空いているものを使う）：@AskAJapanesePharmacist / @AskJapanPharmacist / @AskPharmacistJapan
 - 実名（橋詰昌）は出さない。「Masa」までにとどめる。
 - 「official」「government」など、公的機関と誤解される語は使わない。
 
