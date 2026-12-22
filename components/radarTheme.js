@@ -265,6 +265,31 @@ main.rd-main { max-width:none; padding:0; min-height:0; }
   border:1px solid var(--line2); background:var(--paper2); color:var(--ink); outline:none; resize:vertical; }
 .rd textarea.apply-text:focus { border-color:var(--vial) !important; }
 
+/* ---------- 診断できなかったとき ---------- */
+.rd .fail-k { color:var(--danger); }
+.rd .fail-h { font-family:var(--serif); font-weight:600; font-size:18px; color:var(--danger); letter-spacing:.05em; line-height:1.6;
+  font-feature-settings:"palt"; margin-top:2px; }
+.rd .fail-keep { font-size:13.5px; font-weight:700; color:var(--ink); line-height:1.8; margin-top:6px; }
+
+/* ---------- この端末の診断履歴 ---------- */
+.rd .pick { display:contents; }
+.rd .hist { scroll-margin-top:92px; }
+.rd .hist-head { display:flex; align-items:center; justify-content:space-between; gap:8px 16px; flex-wrap:wrap; }
+.rd .hist .blk-sub { margin:8px 0 4px; }
+.rd .hist-none { font-size:13px; color:var(--ink3); padding:12px 0; }
+.rd .hist-item { padding:12px 0 4px; }
+.rd .hist-meta { display:flex; align-items:baseline; gap:4px 12px; flex-wrap:wrap; }
+.rd .hist-at { font-size:12.5px; color:var(--ink3); }
+.rd .hist-tag { font-size:12px; font-weight:700; line-height:1.7; padding:0 9px; border:1px solid; }
+.rd .hist-tag.failed { background:var(--danger-bg); color:var(--danger); border-color:var(--danger-bd); }
+.rd .hist-ctx { font-size:13px; color:var(--ink2); }
+.rd .hist-len { font-size:12.5px; color:var(--ink3); }
+.rd .hist-text { font-size:13.5px; color:var(--ink2); line-height:1.8; margin-top:2px; overflow-wrap:anywhere; }
+.rd .hist-acts { display:flex; align-items:center; gap:0 20px; flex-wrap:wrap; }
+.rd .hist-foot { border-top:1px solid var(--line); margin-top:4px; }
+.rd .hist-warn { font-size:13px; font-weight:700; color:var(--danger); line-height:1.7; padding:10px 0 0; flex-basis:100%; }
+.rd .link-btn.danger { color:var(--danger); }
+
 /* ---------- フッター ---------- */
 .rd.rd-ft { background:var(--vial-deep); color:#e3eee9; padding:48px 0 0; }
 .rd-ft .ft-grid { display:grid; grid-template-columns:5fr 4fr 3fr; gap:clamp(28px,4vw,64px); padding-bottom:40px; }
@@ -329,5 +354,22 @@ main.rd-main { max-width:none; padding:0; min-height:0; }
 @media (prefers-reduced-motion:reduce) {
   .rd *, .rd *::before, .rd *::after { transition:none !important; animation:none !important; }
   .rd .blk.loading .bar { width:100%; }
+}
+
+/* ---------- 印刷（PDFで保存）。結果だけを紙に出す ---------- */
+.rd .print-only { display:none; }
+.rd .print-head { border-bottom:1px solid var(--vial); padding-bottom:10px; }
+.rd .print-ttl { font-family:var(--serif); font-weight:700; font-size:20px; color:var(--vial); letter-spacing:.05em; line-height:1.6; }
+.rd .print-meta { font-size:12px; color:var(--ink2); line-height:1.7; }
+@media print {
+  body { background:#fff; }
+  .rd .no-print, .rd.rd-ft { display:none !important; }
+  .rd .print-only { display:block !important; }
+  .rd .wrap { max-width:none; padding:0; }
+  .rd .top { padding:0; }
+  .rd .first { display:block; padding-top:0; }
+  .rd .res { gap:14px; }
+  .rd .blk, .rd .item { break-inside:avoid; }
+  .rd mark, .rd .blk.tint, .rd .cell, .rd .lv, .rd .law { -webkit-print-color-adjust:exact; print-color-adjust:exact; }
 }
 `;

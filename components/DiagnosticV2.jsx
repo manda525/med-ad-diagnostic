@@ -3,6 +3,11 @@ import { INDUSTRIES, MEDIA } from "../lib/taxonomy";
 import stats from "../data/stats.json";
 import { superviseFeeFor, buildSubject, buildMetaLines, buildApplyText, buildMailto } from "../lib/supervise";
 import { inferContext } from "../lib/infer";
+import { classifyFailure, RECORDED_FAILURE_KINDS } from "../lib/failure";
+import {
+  getStorage, readHistory, writeHistory, clearHistory, addEntry, removeEntry,
+  buildDoneEntry, buildFailedEntry, entryToResult,
+} from "../lib/history";
 import { RADAR_CSS } from "./radarTheme";
 
 // ===== 定数 =====
@@ -70,6 +75,24 @@ function highlightText(text, riskItems) {
   return spans;
 }
 
+// ===== 履歴の表示用 =====
+function formatAt(iso) {
+  const d = new Date(iso);
+  if (isNaN(d.getTime())) return "";
+  const p = (n) => String(n).padStart(2, "0");
+  return `${d.getMonth() + 1}/${d.getDate()} ${p(d.getHours())}:${p(d.getMinutes())}`;
+}
+function contextLabel(e) {
+  const ind = INDUSTRIES.find((i) => i.id === e.industry);
+  const med = MEDIA.find((m) => m.id === e.media);
+  const subLabel = e.sub ? ind?.subs.find((x) => x.id === e.sub)?.label : "";
+  return `${ind?.label || "―"}${subLabel ? `・${subLabel}` : ""} ／ ${med?.label || "―"}`;
+}
+function snippet(text) {
+  const t = String(text).replace(/\s+/g, " ").trim();
+  return t.length > 44 ? `${t.slice(0, 44)}…` : t;
+}
+
 // ===== メイン =====
 export default function DiagnosticV2() {
   // ウィザード状態
@@ -94,6 +117,15 @@ export default function DiagnosticV2() {
   const [copyState, setCopyState] = useState(null); // null | "ok" | "fail"
   const [showApplyText, setShowApplyText] = useState(false);
   const resultRef = useRef(null);
+  const inputRef = useRef(null);
+  const historyRef = useRef(null);
+
+  // 診断履歴。この端末のブラウザだけに保存する（lib/history.js）。サーバーには送らない。
+  const [history, setHistory] = useState([]);
+  const [histTab, setHistTab] = useState("all"); // all | done | failed
+  const [confirmClear, setConfirmClear] = useState(false);
+  const [failure, setFailure] = useState(null); // 直近の診断失敗（lib/failure.js の分類）
+  const [resultAt, setResultAt] = useState(null); // 表示中の結果の診断日時（PDFの見出し用）
 
   // 課金・利用回数
   const [usageCount, setUsageCount] = useState(0);
@@ -120,6 +152,11 @@ export default function DiagnosticV2() {
   useEffect(() => {
     refreshUsage();
   }, [refreshUsage]);
+
+  // 履歴はマウント後に読む（サーバー描画とクライアントの初回描画を一致させるため）
+  useEffect(() => {
+    setHistory(readHistory(getStorage()));
+  }, []);
 
   // Stripe Checkout からの復帰
   useEffect(() => {
@@ -214,8 +251,18 @@ export default function DiagnosticV2() {
 
   const run = useCallback(async () => {
     if (!canRun) return;
-    setLoading(true); setRes(null); setErr("");
+    setLoading(true); setRes(null); setErr(""); setFailure(null);
     setStepMsg(`法令DB ${stats.law_count}件・ルール${stats.rule_version}（${stats.rule_count}件）から適用範囲を特定中...`);
+    const context = { industry, sub, media, clientIndustry, clientSub };
+    // 失敗の表示と、履歴への記録。サーバーが失敗を返したときは利用回数は減っていない
+    // （診断APIが枠の予約を戻す）。通信が途切れたときだけは断定できない。→ lib/failure.js
+    const failWith = (info) => {
+      setFailure(info);
+      if (RECORDED_FAILURE_KINDS.has(info.kind)) {
+        setHistory((prev) => writeHistory(getStorage(), addEntry(prev, buildFailedEntry({ context, text, failure: info }))));
+      }
+      refreshUsage(); // 回数の表示を、サーバーの値に合わせ直す
+    };
     try {
       const entToken = typeof window !== "undefined" ? (window.localStorage.getItem("med_ad_token") || "") : "";
       setStepMsg("AI診断中...（業種×媒体の法令コンテキストで判定しています）");
@@ -233,17 +280,67 @@ export default function DiagnosticV2() {
         setUsageCount(data.usage.used);
         setIsPro(!!data.usage.pro);
       }
-      if (r.status === 402) { setErr(data.error || "無料診断の上限に達しました。"); return; }
-      if (r.status === 429) { setErr(data.error || "リクエストが集中しています。しばらく置いてからお試しください。"); return; }
-      if (!r.ok) throw new Error(data.error || `API応答エラー (${r.status})`);
+      if (!r.ok) { failWith(classifyFailure({ status: r.status, message: data.error })); return; }
+      if (!data.analysis) { failWith(classifyFailure({ status: 502 })); return; }
       setRes(data);
+      setResultAt(new Date().toISOString());
+      setHistory((prev) => writeHistory(getStorage(), addEntry(prev, buildDoneEntry({ context, text, result: data }))));
       setTimeout(() => resultRef.current?.scrollIntoView({ behavior: "smooth", block: "start" }), 60);
-    } catch (e) {
-      setErr(e.message || "診断に失敗しました。もう一度お試しください。");
+    } catch {
+      // fetch が例外になった＝サーバーの応答を受け取れていない
+      failWith(classifyFailure({ network: true }));
     } finally {
       setLoading(false); setStepMsg("");
     }
-  }, [canRun, text, industry, sub, media, clientIndustry, clientSub]);
+  }, [canRun, text, industry, sub, media, clientIndustry, clientSub, refreshUsage]);
+
+  // 履歴から入力を戻す。結果があるものは結果も戻す。診断はし直さない（回数を使わない）。
+  const restoreEntry = useCallback((entry, withResult) => {
+    setManualPick(true);
+    setIndustry(entry.industry); setSub(entry.sub); setMedia(entry.media);
+    setClientIndustry(entry.clientIndustry); setClientSub(entry.clientSub);
+    setText(entry.text);
+    setErr(""); setFailure(null);
+    setShowApplyText(false); setCopyState(null); setShowRules(false);
+    const restored = withResult ? entryToResult(entry) : null;
+    setRes(restored);
+    setResultAt(restored ? entry.at : null);
+    setTimeout(() => {
+      const el = restored ? resultRef.current : inputRef.current;
+      el?.scrollIntoView({ behavior: "smooth", block: "start" });
+      if (!restored && inputRef.current) inputRef.current.focus({ preventScroll: true });
+    }, 60);
+  }, []);
+
+  const deleteEntry = useCallback((id) => {
+    setHistory((prev) => writeHistory(getStorage(), removeEntry(prev, id)));
+  }, []);
+
+  const clearAllHistory = useCallback(() => {
+    clearHistory(getStorage());
+    setHistory([]);
+    setConfirmClear(false);
+  }, []);
+
+  // PDF保存はブラウザの印刷機能を使う（保存先に「PDFとして保存」を選ぶ）。
+  // 既定のファイル名がタイトルになるため、印刷の間だけタイトルを差し替える。
+  const savePdf = useCallback(() => {
+    if (typeof window === "undefined") return;
+    const d = new Date();
+    const p = (n) => String(n).padStart(2, "0");
+    const prev = document.title;
+    document.title = `薬機レーダー診断結果_${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}`;
+    const restore = () => { document.title = prev; window.removeEventListener("afterprint", restore); };
+    window.addEventListener("afterprint", restore);
+    window.print();
+  }, []);
+
+  const shownHistory = useMemo(
+    () => history.filter((e) => histTab === "all" || (histTab === "done" ? e.status === "done" : e.status === "failed")),
+    [history, histTab]
+  );
+  const doneCount = history.filter((e) => e.status === "done").length;
+  const failedCount = history.length - doneCount;
 
   const a = res?.analysis;
   const jStyle = a ? (JUDGMENT_STYLE[a.final_judgment] || JUDGMENT_STYLE["要修正"]) : null;
@@ -332,7 +429,7 @@ export default function DiagnosticV2() {
       <style dangerouslySetInnerHTML={{ __html: RADAR_CSS }} />
 
       {/* ===== ナビ ===== */}
-      <header className="nav">
+      <header className="nav no-print">
         <div className="wrap">
           <div className="brand">
             <a className="logo" href="https://med-ad-masa.com" target="_blank" rel="noopener noreferrer" aria-label="Pharma-Ad Lab">
@@ -353,7 +450,7 @@ export default function DiagnosticV2() {
       </header>
 
       <div className="wrap top">
-        <div className="mast mono">
+        <div className="mast mono no-print">
           <span>Pharma-Ad Lab</span>
           <span>薬機法・景表法・医療広告GL</span>
           <span>ルール {stats.rule_version}</span>
@@ -361,7 +458,7 @@ export default function DiagnosticV2() {
 
         <div className="first">
           {/* ===== 見出し ===== */}
-          <div className="intro">
+          <div className="intro no-print">
             <div className="head">
               <p className="kicker mono">PHARMA-AD LAB</p>
               <h1>薬機レーダー<span className="sig">。</span></h1>
@@ -384,7 +481,7 @@ export default function DiagnosticV2() {
           <div className="col">
             {/* ===== 監修相談 ===== */}
             {showContact && (
-              <div className="blk tint acc" id="v2-contact">
+              <div className="blk tint acc no-print" id="v2-contact">
                 <p className="blk-h">広告監修・コンサルティングのご相談</p>
                 <p className="blk-p">
                   LP全文精査・薬機法対応・継続監修契約など、薬剤師×医療広告コンプライアンス専門家として対応します。
@@ -400,7 +497,7 @@ export default function DiagnosticV2() {
 
             {/* ===== 上限到達 ===== */}
             {isOverHardLimit && (
-              <div className="blk tint warn">
+              <div className="blk tint warn no-print">
                 <p className="blk-h">本日の無料診断（5回）を使い切りました。24時間後にまた使えます</p>
                 <p className="blk-p">
                   入稿が近い原稿は、薬剤師・薬機法管理者が人の目で確定させます。3円/文字（最低1万円）、1営業日以内に返信します。
@@ -415,18 +512,23 @@ export default function DiagnosticV2() {
             )}
 
             {/* ===== 記入欄（入力・判定条件・実行） ===== */}
-            <div className="form">
+            <div className="form no-print">
               <div className="form-head">
                 <span className="mono">記入欄</span>
                 <span className="quota">
                   {isPro ? "✓ Pro（無制限）" : <>無料・本日あと <span className="num">{remaining}/{HARD_LIMIT}</span>回</>}
                   {isPro && <button type="button" className="link-btn" onClick={openPortal}>支払い・解約</button>}
+                  {history.length > 0 && (
+                    <button type="button" className="link-btn" onClick={() => historyRef.current?.scrollIntoView({ behavior: "smooth", block: "start" })}>
+                      履歴 <span className="num">{history.length}</span>件
+                    </button>
+                  )}
                 </span>
               </div>
               <div className="form-body">
                 <label className="ttl" htmlFor="v2-text">広告文を貼り付ける</label>
                 <p className="sub" id="v2-text-sub">LP文言・SNS投稿・パッケージ文言などをそのまま貼り付けてください（8,000文字まで）。業種と媒体は本文から自動で判定します。</p>
-                <textarea id="v2-text" className="sheet" aria-describedby="v2-text-sub" value={text} onChange={(e) => setText(e.target.value)} spellCheck={false}
+                <textarea id="v2-text" ref={inputRef} className="sheet" aria-describedby="v2-text-sub" value={text} onChange={(e) => setText(e.target.value)} spellCheck={false}
                   placeholder={"例：飲むだけでみるみる痩せる！医師も推奨するサプリで、糖尿病の予防にも。"} />
                 <div className="under">
                   <div className="samples">
@@ -472,7 +574,7 @@ export default function DiagnosticV2() {
 
             {/* ===== 業種・媒体の手動選択（既定は閉じる） ===== */}
             {(pickerOpen || (needsClient && !clientIndustry)) && (
-            <>
+            <div className="pick no-print">
             {/* ===== STEP 1 業種 ===== */}
             <div className="blk">
               <div className="step-head">
@@ -545,25 +647,51 @@ export default function DiagnosticV2() {
               {media && <p className="med-note">◎ {MEDIA.find((m) => m.id === media)?.note}</p>}
             </div>
 
-            </>
+            </div>
             )}
             {loading && (
-              <div className="blk loading" role="status">
+              <div className="blk loading no-print" role="status">
                 <span className="bar" aria-hidden="true" />
                 <span className="msg">{stepMsg}</span>
               </div>
             )}
 
             {err && (
-              <div className="blk tint danger" role="alert">
+              <div className="blk tint danger no-print" role="alert">
                 <p className="blk-p strong">{err}</p>
                 {!isOverHardLimit && <button className="btn btn-rule btn-sm" type="button" onClick={run}>もう一度試す</button>}
+              </div>
+            )}
+
+            {/* ===== 診断できなかったとき ===== */}
+            {failure && !(failure.kind === "limit" && isOverHardLimit) && (
+              <div className="blk tint danger fail no-print" role="alert">
+                <p className="mono fail-k">診断できませんでした</p>
+                <p className="fail-h">{failure.label}</p>
+                <p className="blk-p">{failure.hint}</p>
+                {failure.notConsumed && !isPro && (
+                  <p className="fail-keep">無料診断の回数は消費していません。</p>
+                )}
+                {failure.detail && <p className="item-n">詳細：{failure.detail}</p>}
+                {((canRun && failure.kind !== "refused") || failure.kind === "refused") && (
+                  <div className="acts">
+                    {canRun && failure.kind !== "refused" && <button className="btn btn-rule btn-sm" type="button" onClick={run}>もう一度診断</button>}
+                    {failure.kind === "refused" && <a className="btn btn-rule btn-sm" href="/consult">監修相談へ</a>}
+                  </div>
+                )}
               </div>
             )}
 
             {/* ===== 結果 ===== */}
             {a && (
               <div ref={resultRef} className="res">
+                {/* PDF（印刷）にだけ出す見出し */}
+                <div className="print-only print-head">
+                  <p className="print-ttl">薬機レーダー 診断結果</p>
+                  <p className="print-meta">
+                    {resultAt ? `${formatAt(resultAt)} 診断` : ""}｜{selectedIndustry?.label || "―"}{sub ? `・${selectedIndustry?.subs.find((x) => x.id === sub)?.label || ""}` : ""} ／ {MEDIA.find((m) => m.id === media)?.label || "―"}｜{text.length.toLocaleString()}文字｜ルールブック {res.engine?.rulebook}
+                  </p>
+                </div>
                 {/* 判定ヘッダー */}
                 <div className="blk tint verdict" style={{ borderColor: jStyle.bd, background: jStyle.bg }}>
                   <div className="verdict-row">
@@ -587,6 +715,9 @@ export default function DiagnosticV2() {
                     </div>
                   </div>
                   <p className="verdict-sum">{a.summary}</p>
+                  <div className="acts no-print">
+                    <button type="button" className="btn btn-rule btn-sm" onClick={savePdf}>PDFで保存（印刷）</button>
+                  </div>
                 </div>
 
                 {/* 原文ハイライト */}
@@ -719,7 +850,7 @@ export default function DiagnosticV2() {
 
                 {/* ルール照合（折りたたみ） */}
                 {res.matches?.length > 0 && (
-                  <div className="blk tint plain">
+                  <div className="blk tint plain no-print">
                     <button type="button" className="fold" aria-expanded={showRules} onClick={() => setShowRules(!showRules)}>
                       <span className="fold-i" aria-hidden="true">{showRules ? "−" : "+"}</span> ルールブック照合（{res.matchCount}件マッチ・{res.engine?.rulebook}）
                     </button>
@@ -739,7 +870,7 @@ export default function DiagnosticV2() {
 
                 {/* LINE誘導 */}
                 {isOverFreeLimit && !isOverHardLimit && (
-                  <div className="blk tint ok">
+                  <div className="blk tint ok no-print">
                     <p className="blk-h">LINE登録で最新の法規制アップデートを配信中</p>
                     <p className="blk-p">
                       無料診断は本日あと{remaining}回（24時間で復活）。広告監修のご相談もLINEからどうぞ。
@@ -757,7 +888,7 @@ export default function DiagnosticV2() {
                   </p>
                 </div>
                 {/* 有料監修の申込（診断内容から見積を確定して構造化して送る） */}
-                <div className="blk apply">
+                <div className="blk apply no-print">
                   <p className="apply-h">この診断を、薬剤師の監修で確定させる</p>
                   <p className="blk-p">
                     AIの一次診断は参考情報です。掲載可否の確定と修正文の納品は、薬剤師・薬機法管理者による監修で行います。
@@ -811,11 +942,66 @@ export default function DiagnosticV2() {
                 </div>
               </div>
             )}
+
+            {/* ===== この端末の診断履歴 ===== */}
+            {history.length > 0 && (
+              <div ref={historyRef} id="history" className="blk hist no-print">
+                <div className="hist-head">
+                  <p className="blk-h">この端末の診断履歴 <span className="blk-aside"><span className="num">{history.length}</span>件</span></p>
+                  <div className="chips">
+                    {[["all", "すべて", history.length], ["done", "診断済み", doneCount], ["failed", "できなかった", failedCount]].map(([k, l, n]) => (
+                      <button key={k} type="button" className={`chip ${histTab === k ? "on" : ""}`} aria-pressed={histTab === k} onClick={() => setHistTab(k)}>
+                        {l} <span className="num">{n}</span>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+                <p className="blk-sub">
+                  原稿と結果は、このブラウザにだけ保存されます（当方のサーバーには送りません）。ほかの端末とは共有されません。最大50件です。
+                </p>
+                {shownHistory.length === 0 && <p className="hist-none">該当する履歴はありません。</p>}
+                {shownHistory.map((e) => {
+                  const done = e.status === "done";
+                  const js = done ? (JUDGMENT_STYLE[e.result.analysis.final_judgment] || JUDGMENT_STYLE["要修正"]) : null;
+                  return (
+                    <div key={e.id} className="item hist-item">
+                      <div className="hist-meta">
+                        <span className="num hist-at">{formatAt(e.at)}</span>
+                        {done
+                          ? <span className="hist-tag" style={{ background: js.bg, color: js.c, borderColor: js.bd }}>{e.result.analysis.final_judgment}</span>
+                          : <span className="hist-tag failed">診断できなかった</span>}
+                        <span className="hist-ctx">{contextLabel(e)}</span>
+                        <span className="hist-len"><span className="num">{(e.length ?? e.text.length).toLocaleString()}</span>文字</span>
+                      </div>
+                      <p className="hist-text">
+                        {snippet(e.text)}{!done ? `　― ${e.failure.label}` : ""}
+                      </p>
+                      <div className="hist-acts">
+                        {done && <button type="button" className="link-btn" onClick={() => restoreEntry(e, true)}>結果を見る</button>}
+                        <button type="button" className="link-btn" onClick={() => restoreEntry(e, false)}>入力欄に戻す</button>
+                        <button type="button" className="link-btn muted" onClick={() => deleteEntry(e.id)}>削除</button>
+                      </div>
+                    </div>
+                  );
+                })}
+                <div className="hist-foot">
+                  {confirmClear ? (
+                    <div className="hist-acts">
+                      <span className="hist-warn">履歴{history.length}件をすべて削除します。元に戻せません。</span>
+                      <button type="button" className="link-btn danger" onClick={clearAllHistory}>削除する</button>
+                      <button type="button" className="link-btn muted" onClick={() => setConfirmClear(false)}>やめる</button>
+                    </div>
+                  ) : (
+                    <button type="button" className="link-btn muted" onClick={() => setConfirmClear(true)}>履歴をすべて削除</button>
+                  )}
+                </div>
+              </div>
+            )}
           </div>
         </div>
 
         {/* フッター署名 */}
-        <p className="sign">
+        <p className="sign no-print">
           Pharma-Ad Lab｜医療広告・薬機法コンサルタント まさ（薬剤師）／ 法令DB {stats.law_count}件・ルール{stats.rule_version}（{stats.rule_count}件）
         </p>
       </div>
