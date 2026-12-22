@@ -27,9 +27,12 @@ export default async function handler(req, res) {
     if (record.status === "awaiting_payment") {
       let stripe = null;
       try { stripe = getStripe(); } catch { /* 鍵が無ければ照会しない */ }
-      // 支払い済みに変わったときだけ1回数える（通知とどちらが先でも、依頼1件につき1回）
-      if (stripe) record = await reconcilePayment({ store, stripe, record, onPaid: (paid) => countSupervisePaid(paid.id) });
+      if (stripe) record = await reconcilePayment({ store, stripe, record });
     }
+    // 利用状況の集計：支払い済みを依頼1件につき1回数える（印で二重には数えない）。
+    // ここで受付済みに変えたときだけでなく、状態が「受付済み」のあいだは開くたびに呼ぶ。
+    // 通知の側で数え損ねていても、利用者がこの画面を開いたときに取り戻せる。
+    if (record.status === "paid") await countSupervisePaid(record.id);
     return res.status(200).json(toPublicView(record));
   } catch (e) {
     return fail(res, e);

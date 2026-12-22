@@ -210,12 +210,13 @@ await t("印が空・名前が一覧に無いときは数えない", async () =>
   assert.equal(await F.bumpOnce("evt_C", "nope", undefined, { store }), false);
 });
 await t("数え損なったときに印だけ残らない（再送が来たら数え直せる）", async () => {
-  // 1回目だけ保存先が失敗する。印を付けるのと数えるのは1つの操作なので、失敗した回は印も付かない。
+  // 最初の2回（1回目とそのやり直し）だけ保存先が失敗する。
+  // 印を付けるのと数えるのは1つの操作なので、失敗した回は印も付かない。
   const inner = F.createMemoryFunnelStore();
   let calls = 0;
   const flaky = {
     ...inner,
-    incrOnce: async (...a) => { if (++calls === 1) throw new Error("timeout"); return inner.incrOnce(...a); },
+    incrOnce: async (...a) => { if (++calls <= 2) throw new Error("timeout"); return inner.incrOnce(...a); },
   };
   const quiet = console.error; console.error = () => {};
   try {
@@ -248,7 +249,7 @@ await t("監修の支払い済み：依頼1件につき1回。どこから何度
   assert.equal(await F.countSupervisePaid("", o), false);
   assert.equal(await get(store, "mad:fn:2026-12-22:s_sup_paid"), 2);
 });
-await t("監修の支払い済み：1回目が失敗したら1度だけやり直す。2回とも失敗したら、次に呼ばれたとき取り戻せる", async () => {
+await t("印つきの加算は、1回目が失敗したら1度だけやり直す。2回とも失敗したら、次に呼ばれたとき取り戻せる", async () => {
   const inner = F.createMemoryFunnelStore();
   let failNext = 0, calls = 0;
   const flaky = { ...inner, incrOnce: async (...a) => { calls++; if (failNext > 0) { failNext--; throw new Error("blip"); } return inner.incrOnce(...a); } };
@@ -350,7 +351,7 @@ await t("日数は1〜92に収める。数字でなければ14", () => {
   assert.equal(F.clampDays(undefined), 14);
   assert.equal(F.clampDays("9999"), 92);
 });
-await t("診断した人→監修カード→支払いへのボタン→依頼の作成→支払い の件数と割合", async () => {
+await t("診断→監修カード→支払いへのボタン→依頼の作成→支払い の件数と割合。診断した人は別に返す", async () => {
   const store = F.createMemoryFunnelStore();
   const o = { store, now: NOON };
   // 診断は100回、そのうち訪問者ごとの1回目は40回（＝診断した人の延べ数）
@@ -368,16 +369,17 @@ await t("診断した人→監修カード→支払いへのボタン→依頼�
   const { funnel, events } = await F.readFunnel({ store, days: 1, now: NOON });
   assert.equal(events.sup_mail_click.total, 13);
   // 段に入るボタンは、カードの「依頼してお支払いへ」だけ（メールで申し込むボタンは依頼を作らないので別に返す）
-  assert.deepEqual(funnel.map((s) => s.key), ["diagnosed_people", "card_seen", "pay_click", "request_created", "paid"]);
+  // 段は診断1回を単位にそろえる（最初の段は診断の回数。人の数は people として別に返す）
+  assert.deepEqual(funnel.map((s) => s.key), ["diagnosed", "card_seen", "pay_click", "request_created", "paid"]);
   assert.equal(events.s_dx_ok.total, 100);
-  assert.equal((await F.readFunnel({ store, days: 1, now: NOON })).diagnoses, 100);
-  assert.deepEqual(funnel.map((s) => s.count), [40, 20, 3, 2, 1]);
+  assert.equal((await F.readFunnel({ store, days: 1, now: NOON })).people, 40);
+  assert.deepEqual(funnel.map((s) => s.count), [100, 20, 3, 2, 1]);
   assert.deepEqual(funnel.map((s) => s.source), ["server", "client", "client", "server", "server"]);
   assert.equal((await F.readFunnel({ store, days: 1, now: NOON })).mailClicks, 1);
   assert.equal(funnel[0].ofPrev, null);
-  assert.equal(funnel[1].ofPrev, 0.5);
+  assert.equal(funnel[1].ofPrev, 0.2);   // カードが画面に入った回数 ÷ 診断の回数（どちらも診断1回が単位）
   assert.equal(funnel[2].ofPrev, 0.15);
-  assert.equal(funnel[4].ofFirst, 1 / 40);
+  assert.equal(funnel[4].ofFirst, 1 / 100);
 });
 await t("前の段が0件なら割合は出さない（0で割らない）", async () => {
   const { funnel } = await F.readFunnel({ store: F.createMemoryFunnelStore(), days: 1, now: NOON });
@@ -437,14 +439,15 @@ await t("加算は1往復（EVAL・キーの数・キー・期限）、読むの
     assert.equal(await F.bumpOnce("evt_R", "s_pro_paid", undefined, { now: NOON }), false);
     const once = commands.filter((c) => c[0] === "EVAL" && c[1].includes("'NX'"));
     assert.equal(once.length, 2, "印つきは1回の呼び出しにつき1往復");
-    // キーは「印、数えるキー…」、引数は「印の期限（30日）、回数の期限（400日）」
+    // キーは「印、数えるキー…」、引数は「印の期限、回数の期限」（どちらも400日）
     const markKey = F.markKeyFor("evt_R");
-    assert.deepEqual(once[0].slice(2), ["2", markKey, "mad:fn:2026-12-22:s_pro_paid", String(30 * 86400), String(400 * 86400)]);
-    assert.equal(ttl.get(markKey), String(30 * 86400));
+    assert.deepEqual(once[0].slice(2), ["2", markKey, "mad:fn:2026-12-22:s_pro_paid", String(400 * 86400), String(400 * 86400)]);
+    assert.equal(ttl.get(markKey), String(400 * 86400));
     // 保存先へ送るどの命令にも、印の元の値（支払い画面のIDなど）は載らない
     assert.ok(!commands.some((c) => JSON.stringify(c).includes("evt_R")), "印の元の値を保存先へ送っている");
     assert.equal(ttl.get("mad:fn:2026-12-22:s_pro_paid"), String(400 * 86400));
     assert.ok(!commands.some((c) => c[0] === "SET"), "印だけを先に付ける命令は送らない");
+    assert.equal(F.TTL_SEC, 400 * 86400);
     const out = await F.readFunnel({ days: 92, now: NOON });
     assert.equal(out.backend, "redis");
     assert.equal(out.events.sup_pay_click.total, 2);
@@ -628,8 +631,9 @@ await t("無料枠を使い切ったあとの診断は limit に数える", asyn
   assert.deepEqual(await dxCounts(store), { ok: 5, fail: 1, fails: { limit: 1 } });
   // 同じ訪問者の5回は、1回目〜5回目に1つずつ入る（n1 が「診断した人」の数になる）
   assert.deepEqual(await dxNth(store), { n1: 1, n2: 1, n3: 1, n4: 1, n5: 1 });
-  const { funnel } = await F.readFunnel({ store, days: 1 });
-  assert.equal(funnel[0].count, 1);
+  const out = await F.readFunnel({ store, days: 1 });
+  assert.equal(out.funnel[0].count, 5);
+  assert.equal(out.people, 1);
 });
 await t("別の訪問者の診断は、それぞれ1回目（n1）に数える。失敗して戻した回は数に入らない", async () => {
   const store = freshGlobal();
@@ -685,8 +689,8 @@ await t("正しいトークンで、日付×名前の表と段ごとの件数が
   assert.equal(res.statusCode, 200);
   assert.equal(res.body.days.length, 3);
   assert.equal(res.body.events.s_dx_ok.total, 2);
-  assert.equal(res.body.diagnoses, 2);
-  assert.equal(res.body.funnel[0].count, 1);
+  assert.equal(res.body.funnel[0].count, 2);
+  assert.equal(res.body.people, 1);
   assert.equal(res.headers["Cache-Control"], "no-store");
 });
 await t("トークンが違う・無いときは 401（表は返さない）", async () => {

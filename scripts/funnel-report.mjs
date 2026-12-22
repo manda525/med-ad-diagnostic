@@ -62,7 +62,13 @@ if (!baseFlag && !isLocal && target.origin !== new URL(DEFAULT_BASE).origin) {
 }
 console.error(`接続先: ${target.origin}`);
 
-const res = await fetch(`${base}/api/funnel?days=${days}`, { headers: { Authorization: `Bearer ${token}` } });
+let res;
+try {
+  res = await fetch(`${base}/api/funnel?days=${days}`, { headers: { Authorization: `Bearer ${token}` } });
+} catch (e) {
+  console.error(`失敗（接続できません）: ${(e && e.cause && e.cause.code) || (e && e.message) || e}`);
+  process.exit(2);
+}
 const body = await res.json().catch(() => ({}));
 if (!res.ok) {
   console.error(`失敗 (${res.status}): ${body.error || res.statusText}`);
@@ -109,20 +115,21 @@ const padEnd = (s, n) => String(s) + " ".repeat(Math.max(0, n - width(s)));
 const padStart = (s, n) => " ".repeat(Math.max(0, n - width(s))) + String(s);
 const pct = (v) => (v == null ? "―" : `${(v * 100).toFixed(1)}%`);
 
-const { days: dayList, events, funnel, mailClicks, diagnoses } = body;
+const { days: dayList, events, funnel, mailClicks, people } = body;
 console.log(`薬機レーダー 利用状況（${dayList[0]} 〜 ${dayList[dayList.length - 1]}・${dayList.length}日・日本時間）\n`);
 
 console.log("診断から支払いまで");
 for (const step of funnel) {
-  console.log(`  ${padEnd(step.label, 58)} ${padStart(step.count, 6)}   前の段の ${padStart(pct(step.ofPrev), 6)}   診断した人の ${padStart(pct(step.ofFirst), 6)}`);
+  console.log(`  ${padEnd(step.label, 58)} ${padStart(step.count, 6)}   前の段の ${padStart(pct(step.ofPrev), 6)}   診断の ${padStart(pct(step.ofFirst), 6)}`);
 }
 // どの段も回数で、同じ人・同じ依頼を追いかけた数ではない。読み違えないよう、比の意味を書いて出す。
 const stepOf = (key) => funnel.find((s) => s.key === key) || { count: 0 };
 const ratio = (a, b) => (b > 0 ? pct(a / b) : "―");
-const people = stepOf("diagnosed_people").count, made = stepOf("request_created").count, paid = stepOf("paid").count;
-console.log(`\n  診断できた回数（サーバー） ${diagnoses ?? 0} 回。段の最初は、このうち訪問者ごとの1回目だけ（${people}）。`);
-console.log(`  サーバーが数えた件数どうしの比： 依頼を作った÷診断した人 ${ratio(made, people)} ／ 支払いが済んだ÷依頼を作った ${ratio(paid, made)} ／ 支払いが済んだ÷診断した人 ${ratio(paid, people)}`);
+const who = Number(people) || 0, made = stepOf("request_created").count, paid = stepOf("paid").count;
+console.log(`\n  診断した人の目安（訪問者ごとの1回目の診断・サーバー） ${who}`);
+console.log(`  診断した人に対する件数の比： 依頼を作った ${ratio(made, who)} ／ 支払いが済んだ ${ratio(paid, who)}　　依頼を作ったうち支払いが済んだ ${ratio(paid, made)}`);
 console.log("  比は「同じ期間の件数どうし」で、同じ人・同じ依頼を追った数ではない（前の期間に作った依頼の支払いも混ざる）。件数が少ないうちは大きく揺れ、100%を超えることがある。");
+console.log("  診断した人は、訪問者を Cookie で見分け、最初の利用から24時間で数え直した数。日付の区切りと合わないので、7日以上の範囲で読む。");
 console.log("  （画面）の段は画面から届いた回数。取りこぼしがあり、同じ人が2回押せば2になる。");
 console.log(`  段に入れていない申込の入口：カードの「支払いは後で（メールで申し込む）」 ${mailClicks ?? 0} 回（依頼は作られない。届いたかはメールで確かめる）`);
 

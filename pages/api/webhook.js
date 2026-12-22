@@ -43,7 +43,8 @@ export default async function handler(req, res) {
         const r = await handlePaidSession({ store: getStore(), session });
         if (!r.ok) console.error("[webhook] supervise payment not applied:", r.reason, r.id || "");
         // 利用状況の集計：依頼1件につき1回数える。受付済みに変えたのがこの通知でなくても呼ぶ
-        // （印で二重には数えない。前に数え損ねていれば、通知の再送で取り戻せる）。
+        // （印で二重には数えない）。ここで数え損ねても通知は 200 で返す（集計のために再送させない）。
+        // そのときは、利用者が依頼の状況の画面を開いたときに取り戻す。
         if (r.ok && r.handled) await countSupervisePaid(r.id);
       } catch (e) {
         console.error("[webhook] supervise payment store error:", e.message);
