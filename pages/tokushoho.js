@@ -83,7 +83,7 @@ export default function Tokushoho() {
             ))}
           </tbody>
         </table>
-        <p style={styles.footer}>制定日：2026年6月28日／改定：2026年11月（広告表現の監修を追加）</p>
+        <p style={styles.footer}>制定日：2026年6月28日／改定：2026年12月（広告表現の監修を追加）</p>
       </div>
     </>
   );
