@@ -9,7 +9,7 @@
 
 import { getStore } from "../../lib/requestStore";
 import { getClientIp, hashIp, isSecretConfigured } from "../../lib/usage";
-import { bump, isClientEvent } from "../../lib/funnel";
+import { bump, isClientEvent, keyPrefix } from "../../lib/funnel";
 
 export const config = { api: { bodyParser: { sizeLimit: "1kb" } } };
 
@@ -64,7 +64,7 @@ export default async function handler(req, res) {
     if (isClientEvent(name) && !fromOtherSite(req) && isSecretConfigured()) {
       const store = getStore();
       if (store && store.available()) {
-        const ok = await store.hit(`mad:fn:rl:${hashIp(getClientIp(req))}`, PER_IP_PER_HOUR, 3600);
+        const ok = await store.hit(`${keyPrefix()}rl:${hashIp(getClientIp(req))}`, PER_IP_PER_HOUR, 3600);
         if (ok) await bump(name, typeof dim === "string" ? dim : undefined);
       }
     }

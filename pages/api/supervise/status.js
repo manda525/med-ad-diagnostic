@@ -34,7 +34,7 @@ export default async function handler(req, res) {
     // （確認中・納品済みに進んだ後でも）。通知の側で数え損ねていても、この画面を開いたときに取り戻せる。
     // 数える日は「開いた日」でなく「支払い済みになった日」。後から取り戻しても、その日の件数に入る。
     const paidMs = paidAtMs(record);
-    if (paidMs) await countSupervisePaid(record.id, { now: paidMs, retry: false });
+    if (paidMs) await countSupervisePaid(record.id, { now: paidMs, sessionId: record.sessionId, retry: false });
     return res.status(200).json(toPublicView(record));
   } catch (e) {
     return fail(res, e);

@@ -33,7 +33,12 @@ function takeSwitch(name) {
 const DEFAULT_BASE = "https://med-ad-diagnostic.vercel.app";
 const baseFlag = takeFlag("base");
 const base = (baseFlag || process.env.SUPERVISE_BASE_URL || DEFAULT_BASE).replace(/\/$/, "");
-const days = parseInt(takeFlag("days") || "14", 10) || 14;
+const daysFlag = takeFlag("days");
+const days = daysFlag === undefined || daysFlag === null ? 14 : Number(daysFlag);
+if (!Number.isInteger(days) || days < 1 || days > 92) {
+  console.error(`--days は 1〜92 の整数で指定してください（指定: ${daysFlag}）。`);
+  process.exit(1);
+}
 const daily = takeSwitch("daily");
 const asJson = takeSwitch("json");
 const token = process.env.SUPERVISE_ADMIN_TOKEN;
@@ -115,7 +120,7 @@ const padEnd = (s, n) => String(s) + " ".repeat(Math.max(0, n - width(s)));
 const padStart = (s, n) => " ".repeat(Math.max(0, n - width(s))) + String(s);
 const pct = (v) => (v == null ? "―" : `${(v * 100).toFixed(1)}%`);
 
-const { days: dayList, events, funnel, mailClicks, people } = body;
+const { days: dayList, events, funnel, mailClicks, people, testPayments } = body;
 console.log(`薬機レーダー 利用状況（${dayList[0]} 〜 ${dayList[dayList.length - 1]}・${dayList.length}日・日本時間）\n`);
 
 console.log("診断から支払いまで");
@@ -133,7 +138,8 @@ console.log("  「のべ」は人数ではない。同じ人が別の日にま�
 console.log("  薬のリスト整理（/soudan）を先に使った人と有料プランの利用者は入らない（少なめ）。Cookie を返さないクライアントは毎回入る（多め）。");
 console.log("  （画面）の段は画面から届いた回数。取りこぼしがあり、同じ人が2回押せば2になる。");
 console.log("  「支払いが済んだ」は、あとから増えることがある（数え損ねた分を、依頼の状況の画面が開かれたときに、受付済みに変わった日の件数として足す）。この集計を入れる前の日は、依頼を作った数を数えていない。");
-console.log("  本番の件数だけを出す（プレビューや手元の試しは別の欄）。Stripe がテスト用の鍵のあいだの支払いは、本番では数えない。");
+console.log("  出るのは接続先の環境の件数だけ（本番なら本番だけ。プレビューや手元の試しは別の欄）。Stripe のテスト用の支払い画面での支払いは、本番では数えない。");
+if (testPayments) console.log("  ※ いま本番の Stripe はテスト用の鍵。支払いの段（支払いが済んだ）は数えていないので、0 は「支払いが無い」の意味ではない。");
 console.log(`  段に入れていない申込の入口：カードの「支払いは後で（メールで申し込む）」 ${mailClicks ?? 0} 回（依頼は作られない。届いたかはメールで確かめる）`);
 
 console.log("\n出来事ごとの回数");

@@ -174,24 +174,46 @@ await t("同じ保存先でも、プレビューの数は本番の集計に出�
   });
   assert.equal(await get(store, "mad:fn:preview:2026-12-22:s_dx_ok"), 1);
 });
-await t("本番で Stripe がテスト用の鍵のあいだは、支払い済みを数えない。本番の鍵に替えた後も数え直さない", async () => {
-  assert.equal(F.paymentsAreTest({ VERCEL_ENV: "production", STRIPE_SECRET_KEY: dummy("sk", "test", "abc").replace(/-/g, "_") }), true);
-  assert.equal(F.paymentsAreTest({ VERCEL_ENV: "production", STRIPE_SECRET_KEY: dummy("sk", "live", "abc").replace(/-/g, "_") }), false);
-  assert.equal(F.paymentsAreTest({ VERCEL_ENV: "preview", STRIPE_SECRET_KEY: dummy("sk", "test", "abc").replace(/-/g, "_") }), false);
-  assert.equal(F.paymentsAreTest({}), false);
+await t("本番の欄には、テスト用の支払い画面（cs_test_…）の支払いを数えない。鍵でなく支払い画面のIDで決める", async () => {
+  assert.equal(F.isTestSession("cs_test_a1B2"), true);
+  assert.equal(F.isTestSession("cs_live_a1B2"), false);
+  assert.equal(F.isTestSession(undefined), false);
+  assert.equal(F.countsAsPayment("cs_test_x", { VERCEL_ENV: "production" }), false);
+  assert.equal(F.countsAsPayment("cs_live_x", { VERCEL_ENV: "production" }), true);
+  assert.equal(F.countsAsPayment("cs_test_x", { VERCEL_ENV: "preview" }), true);   // プレビューの欄には数える
+  assert.equal(F.countsAsPayment("cs_test_x", {}), true);                          // 手元の欄にも数える
   const store = F.createMemoryFunnelStore();
   const o = { store, now: NOON };
-  const testKey = ["sk", "test", "localcheck"].join("_");
   const liveKey = ["sk", "live", "localcheck"].join("_");
-  await withEnv({ VERCEL_ENV: "production", STRIPE_SECRET_KEY: testKey }, async () => {
-    assert.equal(await F.countSupervisePaid("SV-TEST-0001", o), false);
-    assert.equal(await get(store, "mad:fn:2026-12-22:s_sup_paid"), 0);
-  });
+  // 鍵を本番用に替えた後で、試しの依頼（テスト用の支払い画面）が開かれても数えない
   await withEnv({ VERCEL_ENV: "production", STRIPE_SECRET_KEY: liveKey }, async () => {
-    assert.equal(await F.countSupervisePaid("SV-TEST-0001", o), false); // 試しの依頼は、あとで開いても数え直さない
-    assert.equal(await F.countSupervisePaid("SV-LIVE-0001", o), true);
+    assert.equal(await F.countSupervisePaid("SV-TEST-0001", { ...o, sessionId: "cs_test_old" }), false);
+    assert.equal(await F.countSupervisePaid("SV-TEST-0001", { ...o, sessionId: "cs_test_old" }), false);
+    assert.equal(await get(store, "mad:fn:2026-12-22:s_sup_paid"), 0);
+    assert.equal(await F.countSupervisePaid("SV-LIVE-0001", { ...o, sessionId: "cs_live_new" }), true);
     assert.equal(await get(store, "mad:fn:2026-12-22:s_sup_paid"), 1);
   });
+  // プレビューでは、テスト用の支払いをプレビューの欄に数える（流れを確かめられる）
+  await withEnv({ VERCEL_ENV: "preview" }, async () => {
+    assert.equal(await F.countSupervisePaid("SV-TEST-0001", { ...o, sessionId: "cs_test_old" }), true);
+    assert.equal(await get(store, "mad:fn:preview:2026-12-22:s_sup_paid"), 1);
+  });
+  await withEnv({ VERCEL_ENV: "production" }, async () => {
+    assert.equal(await get(store, "mad:fn:2026-12-22:s_sup_paid"), 1);
+  });
+});
+await t("本番がテスト用の鍵で動いているあいだは、読む口がそれを伝える（testPayments）", async () => {
+  const testKey = ["sk", "test", "localcheck"].join("_");
+  const liveKey = ["sk", "live", "localcheck"].join("_");
+  assert.equal(F.paymentsAreTest({ VERCEL_ENV: "production", STRIPE_SECRET_KEY: testKey }), true);
+  assert.equal(F.paymentsAreTest({ VERCEL_ENV: "production", STRIPE_SECRET_KEY: liveKey }), false);
+  assert.equal(F.paymentsAreTest({ VERCEL_ENV: "preview", STRIPE_SECRET_KEY: testKey }), false);
+  assert.equal(F.paymentsAreTest({}), false);
+  const store = F.createMemoryFunnelStore();
+  await withEnv({ VERCEL_ENV: "production", STRIPE_SECRET_KEY: testKey }, async () => {
+    assert.equal((await F.readFunnel({ store, days: 1, now: NOON })).testPayments, true);
+  });
+  assert.equal((await F.readFunnel({ store, days: 1, now: NOON })).testPayments, false);
 });
 
 section("日付は日本時間で切り替わる");

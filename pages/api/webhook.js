@@ -1,7 +1,7 @@
 import { getStripe } from "../../lib/stripe";
 import { getStore } from "../../lib/requestStore";
 import { handlePaidSession } from "../../lib/superviseRequest";
-import { bumpOnce, countSupervisePaid, paymentsAreTest } from "../../lib/funnel";
+import { bumpOnce, countSupervisePaid, countsAsPayment } from "../../lib/funnel";
 
 export const config = { api: { bodyParser: false } };
 
@@ -46,7 +46,7 @@ export default async function handler(req, res) {
         // （印で二重には数えない）。ここで数え損ねても通知は 200 で返す（集計のために再送させない）。
         // そのときは、利用者が依頼の状況の画面を開いたときに取り戻す。
         // 支払い済みにならなかった依頼（支払いより先に取消にされていた等）は数えない。
-        if (r.ok && r.handled && r.paidAtMs) await countSupervisePaid(r.id, { now: r.paidAtMs });
+        if (r.ok && r.handled && r.paidAtMs) await countSupervisePaid(r.id, { now: r.paidAtMs, sessionId: session.id });
       } catch (e) {
         console.error("[webhook] supervise payment store error:", e.message);
         return res.status(500).json({ error: "Store unavailable" });
@@ -61,8 +61,8 @@ export default async function handler(req, res) {
   if (event.type === "checkout.session.completed" || event.type === "checkout.session.async_payment_succeeded") {
     const s = event.data.object;
     const ours = s && s.mode === "subscription" && s.metadata && s.metadata.kind === "pro";
-    // 本番で Stripe がテスト用の鍵のあいだは数えない（試しの支払いを本番の件数に入れない）。
-    if (ours && s.payment_status === "paid" && s.id && !paymentsAreTest()) {
+    // 本番では、テスト用の支払い画面のものは数えない（試しの支払いを本番の件数に入れない）。
+    if (ours && s.payment_status === "paid" && s.id && countsAsPayment(s.id)) {
       await bumpOnce(`pro:${s.id}`, "s_pro_paid");
     }
   }
