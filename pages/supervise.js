@@ -5,6 +5,7 @@ import {
   STATUS, STATUS_LABEL, isTerminal, yen, buildSubject, buildMetaLines, buildApplyText, buildMailto,
 } from "../lib/supervise";
 import { getStorage, readLocal, getLocal, removeLocal } from "../lib/superviseLocal";
+import { RADAR_CSS, RADAR_FONT_HREF } from "../components/radarTheme";
 
 // 監修の依頼の状況ページ。/supervise?id=SV-XXXX-XXXX-XXXX
 // 依頼IDを知っている人にだけ状態を見せる。IDなしで開くと、この端末で依頼した一覧を出す。
@@ -52,31 +53,17 @@ function Timeline({ status, history }) {
   // 時刻を出せる段階だけ出す。お支払い＝受付済みになった時刻、確認中・納品＝それぞれになった時刻
   const stamp = [at[STATUS.PAID], null, at[STATUS.REVIEWING], at[STATUS.DELIVERED]];
   return (
-    <ol style={{ listStyle: "none", margin: "0 0 4px", padding: 0, display: "grid", gap: 10 }}>
+    <ol className="sv-steps">
       {STEPS.map((s, i) => {
         // 納品済みなら全段階が完了。それ以外は現在より前の段階が完了
         const done = i < currentIndex || status === STATUS.DELIVERED;
         const current = i === currentIndex && status !== STATUS.DELIVERED;
         const label = current && s.key === STATUS.PAID ? "原稿のご送付（お待ちしています）" : s.label;
         return (
-          <li key={s.key} style={{ display: "flex", alignItems: "center", gap: 10 }}>
-            <span
-              aria-hidden="true"
-              style={{
-                width: 22, height: 22, borderRadius: "50%", flexShrink: 0, display: "inline-flex",
-                alignItems: "center", justifyContent: "center", fontSize: 12, fontWeight: 700,
-                background: done ? "var(--acc)" : current ? "var(--ink)" : "var(--line2)",
-                color: "#fff",
-              }}
-            >
-              {done ? "✓" : i + 1}
-            </span>
-            <span style={{ fontSize: 14, fontWeight: current ? 700 : 500, color: done || current ? "var(--ink)" : "var(--ink3)" }}>
-              {label}
-            </span>
-            {stamp[i] && (done || current) && (
-              <span style={{ fontSize: 11.5, color: "var(--ink3)" }}>{formatAt(stamp[i])}</span>
-            )}
+          <li key={s.key} className={done ? "done" : current ? "cur" : ""} aria-current={current ? "step" : undefined}>
+            <span className="n" aria-hidden="true">{done ? "済" : `0${i + 1}`}</span>
+            <span className="t">{label}{done && <span className="sv-vh">（済み）</span>}</span>
+            {stamp[i] && (done || current) && <span className="at">{formatAt(stamp[i])}</span>}
           </li>
         );
       })}
@@ -218,9 +205,11 @@ export default function SupervisePage() {
   }, [view]);
 
   const action = view ? nextAction(view.status) : null;
-  const card = { background: "var(--paper)", border: "1px solid var(--line)", borderRadius: 14, padding: "1.25rem 1.4rem", marginBottom: 14 };
-  const primary = { fontSize: 14, padding: "11px 26px", borderRadius: 8, border: "none", background: "var(--ink)", color: "#fff", fontWeight: 600, cursor: "pointer" };
-  const ghost = { fontSize: 13, padding: "10px 18px", borderRadius: 8, border: "1px solid var(--line2)", background: "var(--paper)", color: "var(--ink2)", cursor: "pointer" };
+  const backToList = (e) => {
+    e.preventDefault();
+    window.history.replaceState({}, "", "/supervise");
+    setId(""); setView(null); setError(""); setLocals(readLocal(getStorage()));
+  };
 
   return (
     <>
@@ -228,196 +217,214 @@ export default function SupervisePage() {
         <title>監修の依頼状況 | 薬機レーダー</title>
         <meta name="viewport" content="width=device-width, initial-scale=1" />
         <meta name="robots" content="noindex" />
+        {/* 書体はトップと同じ3書体 */}
+        <link rel="preconnect" href="https://fonts.googleapis.com" />
+        <link rel="preconnect" href="https://fonts.gstatic.com" crossOrigin="anonymous" />
+        <link rel="stylesheet" href={RADAR_FONT_HREF} />
       </Head>
-      <div
-        style={{
-          "--ink": "#182430", "--ink2": "#44576B", "--ink3": "#8296A9", "--line": "#E3E9EF", "--line2": "#CBD6E0",
-          "--paper": "#FFFFFF", "--paper2": "#F6F8FA", "--acc": "#0E5E6F", "--acc-bg": "#EAF4F5", "--acc-bd": "#9CC5CC",
-          maxWidth: 720, margin: "0 auto", padding: "28px 16px 64px", color: "var(--ink)",
-          fontFamily: "var(--font-sans)", lineHeight: 1.7,
-        }}
-      >
-        <Link href="/" style={{ display: "inline-block", marginBottom: 18, color: "var(--ink2)", textDecoration: "none", fontSize: 14 }}>
-          ← 診断ツールに戻る
-        </Link>
-        <h1 style={{ fontSize: 22, fontWeight: 700, margin: "0 0 4px", fontFamily: '"Hiragino Mincho ProN","Yu Mincho","Noto Serif JP",serif' }}>
-          監修の依頼状況
-        </h1>
-        <p style={{ fontSize: 12.5, color: "var(--ink3)", margin: "0 0 18px" }}>
-          依頼IDを知っている方だけが、この画面で状態を確認できます。
-        </p>
+      <main className="rd-main">
+        <div className="rd">
+          <style dangerouslySetInnerHTML={{ __html: RADAR_CSS }} />
 
-        {!ready && <p style={{ fontSize: 13, color: "var(--ink3)" }}>読み込み中…</p>}
-
-        {ready && !id && (
-          <>
-            <div style={card}>
-              <p style={{ fontSize: 14, fontWeight: 600, margin: "0 0 8px" }}>依頼IDで確認する</p>
-              <form
-                onSubmit={(e) => { e.preventDefault(); open(inputId); }}
-                style={{ display: "flex", gap: 8, flexWrap: "wrap" }}
-              >
-                <input
-                  value={inputId}
-                  onChange={(e) => setInputId(e.target.value)}
-                  placeholder="SV-XXXX-XXXX-XXXX"
-                  aria-label="依頼ID"
-                  autoCapitalize="characters"
-                  style={{ flex: "1 1 220px", fontSize: 15, padding: "10px 12px", border: "1px solid var(--line2)", borderRadius: 8, fontFamily: "var(--font-mono)" }}
-                />
-                <button type="submit" style={primary}>確認する</button>
-              </form>
-            </div>
-            <div style={card}>
-              <p style={{ fontSize: 14, fontWeight: 600, margin: "0 0 8px" }}>この端末で依頼したもの</p>
-              {locals.length === 0 && (
-                <p style={{ fontSize: 12.5, color: "var(--ink3)", margin: 0 }}>
-                  この端末には依頼の控えがありません。ほかの端末で依頼した場合は、依頼IDを入力してください。
-                </p>
-              )}
-              {locals.map((e) => (
-                <button
-                  key={e.id}
-                  type="button"
-                  onClick={() => open(e.id)}
-                  style={{ display: "block", width: "100%", textAlign: "left", background: "none", border: "none", borderTop: "1px solid var(--line)", padding: "10px 0", cursor: "pointer", color: "var(--ink)" }}
-                >
-                  <span style={{ fontFamily: "var(--font-mono)", fontSize: 13.5, fontWeight: 600 }}>{e.id}</span>
-                  <span style={{ fontSize: 12, color: "var(--ink3)", marginLeft: 10 }}>
-                    {formatAt(e.createdAt)}・{(e.meta && e.meta.length ? e.meta.length.toLocaleString() : "")}文字
-                  </span>
-                </button>
-              ))}
-            </div>
-          </>
-        )}
-
-        {ready && id && loading && !view && <p style={{ fontSize: 13, color: "var(--ink3)" }}>確認しています…</p>}
-
-        {ready && id && error && !view && (
-          <div style={card}>
-            <p role="alert" style={{ fontSize: 14, color: "#B42318", margin: "0 0 10px" }}>{error}</p>
-            <button type="button" style={ghost} onClick={() => load(id)}>もう一度確認する</button>
-            {" "}
-            <a href="/supervise" style={{ fontSize: 13, color: "var(--acc)", marginLeft: 8 }} onClick={(e) => { e.preventDefault(); window.history.replaceState({}, "", "/supervise"); setId(""); setError(""); }}>
-              別の依頼IDで確認する
-            </a>
-          </div>
-        )}
-
-        {view && (
-          <>
-            <div style={card}>
-              <p style={{ fontSize: 11, color: "var(--ink3)", margin: 0 }}>依頼ID</p>
-              <p style={{ fontFamily: "var(--font-mono)", fontSize: 18, fontWeight: 700, margin: "0 0 12px", letterSpacing: "0.02em" }}>{view.id}</p>
-              <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap", marginBottom: 14 }}>
-                <span
-                  style={{
-                    fontSize: 13, fontWeight: 700, padding: "4px 12px", borderRadius: 999,
-                    background: view.status === STATUS.CANCELLED ? "#FEF3F2" : "var(--acc-bg)",
-                    color: view.status === STATUS.CANCELLED ? "#B42318" : "var(--acc)",
-                    border: `1px solid ${view.status === STATUS.CANCELLED ? "#FDA29B" : "var(--acc-bd)"}`,
-                  }}
-                >
-                  {STATUS_LABEL[view.status] || view.status}
-                </span>
-                <span style={{ fontSize: 12, color: "var(--ink3)" }}>最終更新 {formatAt(view.updatedAt)}</span>
-                <button type="button" style={{ ...ghost, padding: "5px 12px", fontSize: 12 }} onClick={() => load(view.id)} disabled={loading}>
-                  {loading ? "更新中…" : "状態を更新"}
-                </button>
+          <header className="nav">
+            <div className="wrap">
+              <div className="brand">
+                <a className="logo" href="https://med-ad-masa.com" target="_blank" rel="noopener noreferrer" aria-label="Pharma-Ad Lab">
+                  <svg viewBox="0 0 512 512" aria-hidden="true">
+                    <rect width="512" height="512" rx="112" fill="#0f5b4e" />
+                    <rect x="196" y="74" width="120" height="58" rx="16" fill="#f3f1e9" />
+                    <rect x="182" y="148" width="148" height="298" rx="70" fill="#f3f1e9" />
+                    <path d="M182 326h148v50a70 70 0 0 1-70 70h-8a70 70 0 0 1-70-70z" fill="#d4451b" />
+                  </svg>
+                  <span>Pharma<span className="ad">-Ad</span><span className="lab">Lab</span></span>
+                </a>
+                <Link className="tool" href="/">薬機レーダー</Link>
               </div>
-              {view.status !== STATUS.CANCELLED && <Timeline status={view.status} history={view.history} />}
+              <nav className="navlinks" aria-label="主なメニュー">
+                <Link className="navlink" href="/">診断ツールに戻る</Link>
+                <Link className="navlink" href="/consult">監修サービスのご案内</Link>
+              </nav>
+            </div>
+          </header>
+
+          <div className="wrap top">
+            <div className="mast mono">
+              <span>Pharma-Ad Lab</span>
+              <span>薬剤師による監修</span>
+              <span>依頼状況</span>
             </div>
 
-            {action && (
-              <div style={{ ...card, border: "2px solid var(--ink)" }}>
-                <p style={{ fontSize: 16, fontWeight: 700, margin: "0 0 6px" }}>{action.title}</p>
-                <p style={{ fontSize: 13, color: "var(--ink2)", margin: "0 0 12px" }}>{action.body}</p>
+            <div className="sv-col">
+              <div>
+                <h1 className="sv-h1">監修の依頼状況<span className="sig">。</span></h1>
+                <p className="sv-lead">依頼IDを知っている方だけが、この画面で状態を確認できます。</p>
+              </div>
 
-                {view.status === STATUS.AWAITING_PAYMENT && (
-                  <>
-                    <button type="button" style={{ ...primary, opacity: payBusy ? 0.6 : 1 }} onClick={resumePayment} disabled={payBusy}>
-                      {payBusy ? "お支払い画面を開いています…" : "お支払いに進む"}
-                    </button>
-                    {payError && <p role="alert" style={{ fontSize: 12.5, color: "#B42318", margin: "8px 0 0" }}>{payError}</p>}
-                  </>
-                )}
+              {!ready && <p className="sv-msg">読み込み中…</p>}
 
-                {view.status === STATUS.PAID && (
-                  <>
-                    {apply ? (
-                      <>
-                        <button type="button" style={primary} onClick={copyAndOpenMail}>申込内容をコピーしてメールを開く</button>
-                        {copyState === "ok" && (
-                          <p style={{ fontSize: 12.5, color: "var(--acc)", margin: "10px 0 0" }}>
-                            ✓ 申込内容（原稿の全文つき）をコピーしました。開いたメールの本文に貼り付けて送信してください。
-                          </p>
-                        )}
-                        {copyState === "fail" && (
-                          <p style={{ fontSize: 12.5, color: "#7A2E0E", margin: "10px 0 0" }}>
-                            自動コピーができませんでした。下の内容を選択してコピーし、{CONTACT_EMAIL} 宛にお送りください。
-                          </p>
-                        )}
-                        <p style={{ margin: "10px 0 0" }}>
-                          <button type="button" onClick={() => setShowText((v) => !v)}
-                            style={{ background: "none", border: "none", padding: 0, cursor: "pointer", fontSize: 12, color: "var(--ink3)", textDecoration: "underline" }}>
-                            {showText ? "申込内容を隠す" : "メールが開かない場合はこちら（申込内容を表示）"}
-                          </button>
-                        </p>
-                        {showText && (
-                          <textarea readOnly value={apply.text} onFocus={(e) => e.target.select()}
-                            style={{ width: "100%", minHeight: 180, marginTop: 8, fontSize: 12, lineHeight: 1.7, padding: 10, border: "1px solid var(--line2)", borderRadius: 8, background: "var(--paper2)", color: "var(--ink)" }} />
-                        )}
-                      </>
-                    ) : (
-                      <p style={{ fontSize: 13, margin: 0 }}>
-                        この端末には原稿が残っていません。依頼した端末で開くか、
-                        <a href={`mailto:${CONTACT_EMAIL}?subject=${encodeURIComponent(`【監修申込 ${view.id}】原稿のご送付`)}`} style={{ color: "var(--acc)" }}>
-                          {CONTACT_EMAIL}
-                        </a>
-                        へ、件名に依頼IDを入れて原稿をお送りください。
+              {ready && !id && (
+                <>
+                  <div className="blk">
+                    <label className="blk-h" htmlFor="sv-id">依頼IDで確認する</label>
+                    <form className="sv-form" onSubmit={(e) => { e.preventDefault(); open(inputId); }}>
+                      <input
+                        id="sv-id"
+                        className="sv-id"
+                        value={inputId}
+                        onChange={(e) => setInputId(e.target.value)}
+                        placeholder="SV-XXXX-XXXX-XXXX"
+                        autoCapitalize="characters"
+                        autoComplete="off"
+                        spellCheck={false}
+                      />
+                      <button type="submit" className="btn btn-fill btn-sm">確認する</button>
+                    </form>
+                  </div>
+                  <div className="blk">
+                    <p className="blk-h">この端末で依頼したもの</p>
+                    {locals.length === 0 && (
+                      <p className="blk-p">
+                        この端末には依頼の控えがありません。ほかの端末で依頼した場合は、依頼IDを入力してください。
                       </p>
                     )}
-                  </>
-                )}
-              </div>
-            )}
+                    {locals.length > 0 && (
+                      <div className="sv-list">
+                        {locals.map((e) => (
+                          <button key={e.id} type="button" className="sv-row" onClick={() => open(e.id)}>
+                            <span className="sv-rid">{e.id}</span>
+                            <span className="sv-rmeta">
+                              {formatAt(e.createdAt)}・{(e.meta && e.meta.length ? e.meta.length.toLocaleString() : "")}文字
+                            </span>
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                </>
+              )}
 
-            <div style={card}>
-              <p style={{ fontSize: 14, fontWeight: 600, margin: "0 0 8px" }}>依頼の内容</p>
-              <dl style={{ display: "grid", gridTemplateColumns: "auto 1fr", gap: "6px 16px", margin: 0, fontSize: 13 }}>
-                <dt style={{ color: "var(--ink3)" }}>原稿の分量</dt><dd style={{ margin: 0 }}>{view.length.toLocaleString()}文字</dd>
-                <dt style={{ color: "var(--ink3)" }}>業種・媒体</dt>
-                <dd style={{ margin: 0 }}>{view.industryLabel}{view.subLabel ? `（${view.subLabel}）` : ""}／{view.mediaLabel || "未指定"}</dd>
-                <dt style={{ color: "var(--ink3)" }}>AI一次判定</dt>
-                <dd style={{ margin: 0 }}>{view.judgment}{view.riskScore != null ? `（リスクスコア ${view.riskScore}）` : ""}</dd>
-                <dt style={{ color: "var(--ink3)" }}>監修料金</dt><dd style={{ margin: 0 }}>¥{yen(view.fee)}（税別）</dd>
-                <dt style={{ color: "var(--ink3)" }}>消費税</dt><dd style={{ margin: 0 }}>¥{yen(view.tax)}</dd>
-                <dt style={{ color: "var(--ink3)" }}>お支払い額</dt><dd style={{ margin: 0, fontWeight: 700 }}>¥{yen(view.total)}（税込）</dd>
-              </dl>
-              {local && (
-                <p style={{ margin: "12px 0 0", fontSize: 12, color: "var(--ink3)" }}>
-                  この端末に原稿の控えがあります（サーバーには保存していません）。
-                  {" "}
-                  <button type="button" onClick={deleteLocalCopy}
-                    style={{ background: "none", border: "none", padding: 0, cursor: "pointer", fontSize: 12, color: "var(--ink3)", textDecoration: "underline" }}>
-                    この端末から消す
-                  </button>
-                </p>
+              {ready && id && loading && !view && <p className="sv-msg" role="status">確認しています…</p>}
+
+              {ready && id && error && !view && (
+                <div className="blk tint danger" role="alert">
+                  <p className="blk-p strong">{error}</p>
+                  <div className="acts">
+                    <button type="button" className="btn btn-rule btn-sm" onClick={() => load(id)}>もう一度確認する</button>
+                    <a className="link-btn" href="/supervise" onClick={backToList}>別の依頼IDで確認する</a>
+                  </div>
+                </div>
+              )}
+
+              {view && (
+                <>
+                  <div className="blk">
+                    <p className="mono sv-k">依頼ID</p>
+                    <p className="sv-idv">{view.id}</p>
+                    <div className="sv-state">
+                      <span className={`sv-badge ${view.status === STATUS.CANCELLED ? "cancelled" : ""}`}>
+                        {STATUS_LABEL[view.status] || view.status}
+                      </span>
+                      <span className="sv-upd">最終更新 <span className="num">{formatAt(view.updatedAt)}</span></span>
+                      <button type="button" className="link-btn" onClick={() => load(view.id)} disabled={loading}>
+                        {loading ? "更新中…" : "状態を更新"}
+                      </button>
+                    </div>
+                    {view.status !== STATUS.CANCELLED && <Timeline status={view.status} history={view.history} />}
+                  </div>
+
+                  {action && (
+                    <div className="blk apply">
+                      <p className="apply-h">{action.title}</p>
+                      <p className="blk-p">{action.body}</p>
+
+                      {view.status === STATUS.AWAITING_PAYMENT && (
+                        <>
+                          <div className="acts">
+                            <button type="button" className="btn btn-fill btn-sm" onClick={resumePayment} disabled={payBusy}>
+                              {payBusy ? "お支払い画面を開いています…" : "お支払いに進む"}
+                            </button>
+                          </div>
+                          {payError && <p role="alert" className="copy sup-err">{payError}</p>}
+                        </>
+                      )}
+
+                      {view.status === STATUS.PAID && (
+                        <>
+                          {apply ? (
+                            <>
+                              <div className="acts">
+                                <button type="button" className="btn btn-fill btn-sm" onClick={copyAndOpenMail}>申込内容をコピーしてメールを開く</button>
+                              </div>
+                              {copyState === "ok" && (
+                                <p className="copy ok">
+                                  ✓ 申込内容（原稿の全文つき）をコピーしました。開いたメールの本文に貼り付けて送信してください。
+                                </p>
+                              )}
+                              {copyState === "fail" && (
+                                <p className="copy fail">
+                                  自動コピーができませんでした。下の内容を選択してコピーし、{CONTACT_EMAIL} 宛にお送りください。
+                                </p>
+                              )}
+                              <p style={{ margin: "10px 0 0" }}>
+                                <button type="button" className="link-btn muted" onClick={() => setShowText((v) => !v)}>
+                                  {showText ? "申込内容を隠す" : "メールが開かない場合はこちら（申込内容を表示）"}
+                                </button>
+                              </p>
+                              {showText && (
+                                <textarea readOnly className="apply-text" value={apply.text} onFocus={(e) => e.target.select()} />
+                              )}
+                            </>
+                          ) : (
+                            <p className="blk-p ink" style={{ marginTop: 12 }}>
+                              この端末には原稿が残っていません。依頼した端末で開くか、
+                              <a className="src" href={`mailto:${CONTACT_EMAIL}?subject=${encodeURIComponent(`【監修申込 ${view.id}】原稿のご送付`)}`}>
+                                {CONTACT_EMAIL}
+                              </a>
+                              へ、件名に依頼IDを入れて原稿をお送りください。
+                            </p>
+                          )}
+                        </>
+                      )}
+                    </div>
+                  )}
+
+                  <div className="blk">
+                    <p className="blk-h">依頼の内容</p>
+                    <dl className="sv-dl">
+                      <dt>原稿の分量</dt><dd><span className="num">{view.length.toLocaleString()}</span>文字</dd>
+                      <dt>業種・媒体</dt>
+                      <dd>{view.industryLabel}{view.subLabel ? `（${view.subLabel}）` : ""}／{view.mediaLabel || "未指定"}</dd>
+                      <dt>AI一次判定</dt>
+                      <dd>{view.judgment}{view.riskScore != null ? `（リスクスコア ${view.riskScore}）` : ""}</dd>
+                      <dt>監修料金</dt><dd><span className="num">¥{yen(view.fee)}</span>（税別）</dd>
+                      <dt>消費税</dt><dd><span className="num">¥{yen(view.tax)}</span></dd>
+                      <dt>お支払い額</dt><dd className="total"><span className="num">¥{yen(view.total)}</span>（税込）</dd>
+                    </dl>
+                    {local && (
+                      <p className="sv-note">
+                        この端末に原稿の控えがあります（サーバーには保存していません）。
+                        {" "}
+                        <button type="button" className="link-btn muted" onClick={deleteLocalCopy}>この端末から消す</button>
+                      </p>
+                    )}
+                  </div>
+
+                  <p className="sv-note">
+                    お問い合わせは {CONTACT_EMAIL} へ（件名に依頼IDを添えてください）。{" "}
+                    <Link className="src" href="/tokushoho">特定商取引法に基づく表記</Link>
+                    {" ・ "}
+                    <a className="src" href="/supervise" onClick={backToList}>別の依頼を見る</a>
+                  </p>
+                </>
               )}
             </div>
 
-            <p style={{ fontSize: 12, color: "var(--ink3)" }}>
-              お問い合わせは {CONTACT_EMAIL} へ（件名に依頼IDを添えてください）。{" "}
-              <Link href="/tokushoho" style={{ color: "var(--acc)" }}>特定商取引法に基づく表記</Link>
-              {" ・ "}
-              <a href="/supervise" style={{ color: "var(--acc)" }} onClick={(e) => { e.preventDefault(); window.history.replaceState({}, "", "/supervise"); setId(""); setView(null); setError(""); setLocals(readLocal(getStorage())); }}>
-                別の依頼を見る
-              </a>
+            <p className="sign">
+              Pharma-Ad Lab｜医療広告・薬機法コンサルタント まさ（薬剤師）
             </p>
-          </>
-        )}
-      </div>
+          </div>
+        </div>
+      </main>
     </>
   );
 }
