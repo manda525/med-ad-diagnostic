@@ -84,8 +84,14 @@ console.log(`薬機レーダー 利用状況（${dayList[0]} 〜 ${dayList[dayLi
 
 console.log("診断から支払いまで");
 for (const step of funnel) {
-  console.log(`  ${padEnd(step.label, 44)} ${padStart(step.count, 6)}   前の段の ${padStart(pct(step.ofPrev), 6)}   診断の ${padStart(pct(step.ofFirst), 6)}`);
+  console.log(`  ${padEnd(step.label, 58)} ${padStart(step.count, 6)}   前の段の ${padStart(pct(step.ofPrev), 6)}   診断の ${padStart(pct(step.ofFirst), 6)}`);
 }
+// 画面の段とサーバーの段は数え方が違う。確かな比（サーバーの段どうし）を別に出す。
+const stepOf = (key) => funnel.find((s) => s.key === key) || { count: 0 };
+const ratio = (a, b) => (b > 0 ? pct(a / b) : "―");
+const dx = stepOf("diagnosed").count, made = stepOf("request_created").count, paid = stepOf("paid").count;
+console.log(`\n  確かな比（サーバーが数えた件数どうし）： 依頼を作った÷診断できた ${ratio(made, dx)} ／ 支払いが済んだ÷依頼を作った ${ratio(paid, made)} ／ 支払いが済んだ÷診断できた ${ratio(paid, dx)}`);
+console.log("  （画面）の段は画面から届いた回数。取りこぼしがあり、同じ人が2回押せば2になる。段の間の割合は目安で、100%を超えることがある。");
 
 console.log("\n出来事ごとの回数");
 for (const [name, row] of Object.entries(events)) {

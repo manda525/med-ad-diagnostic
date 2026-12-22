@@ -163,7 +163,7 @@ await t("保存先が使えないときは何もしない（例外を出さず f
   assert.equal(await F.bump("dx_ok", undefined, { store: { backend: "none", available: () => false } }), false);
 });
 await t("保存先が例外を出しても、外へ出さず false", async () => {
-  const broken = { available: () => true, incr: async () => { throw new Error("upstash is down"); }, once: async () => { throw new Error("down"); } };
+  const broken = { available: () => true, incr: async () => { throw new Error("upstash is down"); }, incrOnce: async () => { throw new Error("down"); } };
   const quiet = console.error; console.error = () => {};
   try {
     assert.equal(await F.bump("dx_ok", undefined, { store: broken }), false);
@@ -171,7 +171,7 @@ await t("保存先が例外を出しても、外へ出さず false", async () =>
   } finally { console.error = quiet; }
 });
 await t("保存先が固まって返事をしなくても、待つのは決めた時間まで（本体を待たせない）", async () => {
-  const hung = { available: () => true, incr: () => new Promise(() => {}), once: () => new Promise(() => {}) };
+  const hung = { available: () => true, incr: () => new Promise(() => {}), incrOnce: () => new Promise(() => {}) };
   const quiet = console.error; console.error = () => {};
   try {
     const t0 = Date.now();
@@ -208,6 +208,30 @@ await t("印が空・名前が一覧に無いときは数えない", async () =>
   const store = F.createMemoryFunnelStore();
   assert.equal(await F.bumpOnce("", "s_pro_paid", undefined, { store }), false);
   assert.equal(await F.bumpOnce("evt_C", "nope", undefined, { store }), false);
+});
+await t("数え損なったときに印だけ残らない（再送が来たら数え直せる）", async () => {
+  // 1回目だけ保存先が失敗する。印を付けるのと数えるのは1つの操作なので、失敗した回は印も付かない。
+  const inner = F.createMemoryFunnelStore();
+  let calls = 0;
+  const flaky = {
+    ...inner,
+    incrOnce: async (...a) => { if (++calls === 1) throw new Error("timeout"); return inner.incrOnce(...a); },
+  };
+  const quiet = console.error; console.error = () => {};
+  try {
+    assert.equal(await F.bumpOnce("cs_retry", "s_pro_paid", undefined, { store: flaky, now: NOON }), false);
+  } finally { console.error = quiet; }
+  assert.equal(await get(inner, "mad:fn:2026-12-22:s_pro_paid"), 0);
+  assert.equal(await F.bumpOnce("cs_retry", "s_pro_paid", undefined, { store: flaky, now: NOON }), true);  // 再送
+  assert.equal(await F.bumpOnce("cs_retry", "s_pro_paid", undefined, { store: flaky, now: NOON }), false); // さらに再送
+  assert.equal(await get(inner, "mad:fn:2026-12-22:s_pro_paid"), 1);
+});
+await t("印つきでも、区分のある出来事は合計と区分の両方を1回だけ増やす", async () => {
+  const store = F.createMemoryFunnelStore();
+  await F.bumpOnce("m1", "s_pro_checkout", "individual", { store, now: NOON });
+  await F.bumpOnce("m1", "s_pro_checkout", "individual", { store, now: NOON });
+  assert.equal(await get(store, "mad:fn:2026-12-22:s_pro_checkout"), 1);
+  assert.equal(await get(store, "mad:fn:2026-12-22:s_pro_checkout:individual"), 1);
 });
 
 // ============================================================================
@@ -293,8 +317,13 @@ await t("診断→監修カード→依頼のボタン→依頼の作成→支�
   for (let i = 0; i < 1; i++) await F.bump("sup_mail_click", "card", o);
   for (let i = 0; i < 2; i++) await F.bump("s_sup_created", undefined, o);
   for (let i = 0; i < 1; i++) await F.bump("s_sup_paid", undefined, o);
-  const { funnel } = await F.readFunnel({ store, days: 1, now: NOON });
+  // カードの外のボタン（上限のお知らせ・依頼状況の画面）は「カードが画面に入った」を通らないので、段には足さない
+  for (let i = 0; i < 7; i++) await F.bump("sup_mail_click", "limit", o);
+  for (let i = 0; i < 5; i++) await F.bump("sup_mail_click", "status", o);
+  const { funnel, events } = await F.readFunnel({ store, days: 1, now: NOON });
+  assert.equal(events.sup_mail_click.total, 13);
   assert.deepEqual(funnel.map((s) => s.count), [40, 20, 4, 2, 1]);
+  assert.deepEqual(funnel.map((s) => s.source), ["server", "client", "client", "server", "server"]);
   assert.equal(funnel[0].ofPrev, null);
   assert.equal(funnel[1].ofPrev, 0.5);
   assert.equal(funnel[2].ofPrev, 0.2);
@@ -312,7 +341,7 @@ await t("保存先が使えなくても、0の表を返す", async () => {
 
 // ============================================================================
 section("Upstash に送る命令の形");
-await t("加算は1往復（EVAL・キーの数・キー・期限）、読むのは MGET、印は SET NX EX", async () => {
+await t("加算は1往復（EVAL・キーの数・キー・期限）、読むのは MGET、印つきの加算も1往復", async () => {
   const data = new Map();
   const ttl = new Map();
   const commands = [];
@@ -323,17 +352,22 @@ await t("加算は1往復（EVAL・キーの数・キー・期限）、読むの
     let result = null;
     if (cmd[0] === "EVAL") {
       const n = Number(cmd[2]);
-      const keys = cmd.slice(3, 3 + n);
-      for (const k of keys) {
-        const v = (data.get(k) || 0) + 1;
-        data.set(k, v);
-        if (v === 1) ttl.set(k, cmd[3 + n]);
+      let keys = cmd.slice(3, 3 + n);
+      const args = cmd.slice(3 + n);
+      const once = cmd[1].includes("'NX'"); // 印つきのスクリプト（1つ目のキーが印）
+      if (once && data.has(keys[0])) {
+        result = 0;
+      } else {
+        if (once) { data.set(keys[0], 1); ttl.set(keys[0], args[0]); keys = keys.slice(1); }
+        for (const k of keys) {
+          const v = (data.get(k) || 0) + 1;
+          data.set(k, v);
+          if (v === 1) ttl.set(k, args[args.length - 1]);
+        }
+        result = once ? 1 : n;
       }
-      result = n;
     } else if (cmd[0] === "MGET") {
       result = cmd.slice(1).map((k) => (data.has(k) ? String(data.get(k)) : null));
-    } else if (cmd[0] === "SET") {
-      if (data.has(cmd[1])) result = null; else { data.set(cmd[1], 1); result = "OK"; }
     }
     return { ok: true, json: async () => ({ result }) };
   };
@@ -346,12 +380,18 @@ await t("加算は1往復（EVAL・キーの数・キー・期限）、読むの
     assert.equal(await F.bump("sup_pay_click", "card", { now: NOON }), true);
     const ev = commands.filter((c) => c[0] === "EVAL");
     assert.equal(ev.length, 2);
+    assert.ok(!ev[0][1].includes("'NX'"));
     assert.deepEqual(ev[0].slice(2), ["2", "mad:fn:2026-12-22:sup_pay_click", "mad:fn:2026-12-22:sup_pay_click:card", String(400 * 86400)]);
     assert.equal(ttl.get("mad:fn:2026-12-22:sup_pay_click"), String(400 * 86400));
     assert.equal(await F.bumpOnce("evt_R", "s_pro_paid", undefined, { now: NOON }), true);
     assert.equal(await F.bumpOnce("evt_R", "s_pro_paid", undefined, { now: NOON }), false);
-    const set = commands.find((c) => c[0] === "SET");
-    assert.deepEqual(set, ["SET", "mad:fn:seen:evt_R", "1", "NX", "EX", String(30 * 86400)]);
+    const once = commands.filter((c) => c[0] === "EVAL" && c[1].includes("'NX'"));
+    assert.equal(once.length, 2, "印つきは1回の呼び出しにつき1往復");
+    // キーは「印、数えるキー…」、引数は「印の期限（30日）、回数の期限（400日）」
+    assert.deepEqual(once[0].slice(2), ["2", "mad:fn:seen:evt_R", "mad:fn:2026-12-22:s_pro_paid", String(30 * 86400), String(400 * 86400)]);
+    assert.equal(ttl.get("mad:fn:seen:evt_R"), String(30 * 86400));
+    assert.equal(ttl.get("mad:fn:2026-12-22:s_pro_paid"), String(400 * 86400));
+    assert.ok(!commands.some((c) => c[0] === "SET"), "印だけを先に付ける命令は送らない");
     const out = await F.readFunnel({ days: 92, now: NOON });
     assert.equal(out.backend, "redis");
     assert.equal(out.events.sup_pay_click.total, 2);
@@ -404,6 +444,26 @@ await t("よそのサイトから送られたもの（Origin のホストが違�
   await call(H.ev, evReq({ name: "dx_ok" }, { headers: { "x-forwarded-for": "10.7.3.1", origin: "not a url" } }));
   assert.equal(await get(store, `mad:fn:${today}:dx_ok`), 0);
   await call(H.ev, evReq({ name: "dx_ok" }, { headers: { "x-forwarded-for": "10.7.3.1", origin: "https://radar.example" } }));
+  assert.equal(await get(store, `mad:fn:${today}:dx_ok`), 1);
+});
+await t("ブラウザが別サイト発と申告した要求（Sec-Fetch-Site）は数えない。same-origin は数える", async () => {
+  const store = freshGlobal();
+  for (const site of ["cross-site", "same-site", "none"]) {
+    await call(H.ev, evReq({ name: "dx_ok" }, { headers: { "x-forwarded-for": "10.7.3.2", "sec-fetch-site": site } }));
+  }
+  assert.equal(await get(store, `mad:fn:${today}:dx_ok`), 0);
+  await call(H.ev, evReq({ name: "dx_ok" }, { headers: { "x-forwarded-for": "10.7.3.2", "sec-fetch-site": "same-origin", origin: "https://radar.example" } }));
+  assert.equal(await get(store, `mad:fn:${today}:dx_ok`), 1);
+});
+await t("転送ホストが複数の値で届いても、自分のホスト名なら数える（大文字小文字も区別しない）", async () => {
+  const store = freshGlobal();
+  await call(H.ev, evReq({ name: "dx_ok" }, { headers: {
+    "x-forwarded-for": "10.7.3.3", host: "internal.local", "x-forwarded-host": "Radar.Example, proxy.internal", origin: "https://radar.example",
+  } }));
+  assert.equal(await get(store, `mad:fn:${today}:dx_ok`), 1);
+  await call(H.ev, evReq({ name: "dx_ok" }, { headers: {
+    "x-forwarded-for": "10.7.3.3", host: "internal.local", "x-forwarded-host": "radar.example, proxy.internal", origin: "https://other.example",
+  } }));
   assert.equal(await get(store, `mad:fn:${today}:dx_ok`), 1);
 });
 await t("同じIPからは1時間に120回まで数える。別のIPは別枠", async () => {
@@ -624,11 +684,24 @@ await t("sendBeacon が無い・断られたときは fetch（keepalive）で送
     assert.deepEqual(JSON.parse(calls[0][1].body), { name: "pdf_save" });
   } finally { globalThis.fetch = realFetch; delete globalThis.window; delete globalThis.navigator; }
 });
-await t("送信が失敗しても例外を出さない（sendBeacon が投げる・fetch が失敗する）", async () => {
+await t("sendBeacon が例外を出す環境では、fetch で送り直す", async () => {
+  const calls = [];
+  const realFetch = globalThis.fetch;
+  globalThis.window = {};
+  Object.defineProperty(globalThis, "navigator", { value: { sendBeacon: () => { throw new TypeError("blob type refused"); } }, configurable: true });
+  globalThis.fetch = (url, init) => { calls.push([url, init]); return Promise.resolve({ ok: true }); };
+  try {
+    T.track("sup_pay_click", "card");
+    assert.equal(calls.length, 1);
+    assert.deepEqual(JSON.parse(calls[0][1].body), { name: "sup_pay_click", dim: "card" });
+  } finally { globalThis.fetch = realFetch; delete globalThis.window; delete globalThis.navigator; }
+});
+await t("送信が失敗しても例外を出さない（sendBeacon も fetch も失敗する）", async () => {
   const realFetch = globalThis.fetch;
   globalThis.window = {};
   Object.defineProperty(globalThis, "navigator", { value: { sendBeacon: () => { throw new Error("blocked"); } }, configurable: true });
   try {
+    globalThis.fetch = () => { throw new Error("fetch refused"); };
     T.track("dx_ok");
     Object.defineProperty(globalThis, "navigator", { value: {}, configurable: true });
     globalThis.fetch = () => Promise.reject(new Error("offline"));

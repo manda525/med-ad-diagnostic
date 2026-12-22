@@ -25,13 +25,29 @@ function readBody(req) {
   return {};
 }
 
-// よそのサイトの画面から送られたものは数えない（Origin が付いていて、ホストが違うとき）
+// よそのサイトの画面から送られたものは数えない。
+// - ブラウザが「別サイト発」と申告している（Sec-Fetch-Site が same-origin 以外）
+// - Origin が付いていて、こちらのホスト名のどれとも一致しない
+// どちらのヘッダーも無い要求（古いブラウザ・ブラウザ以外）は通す。ここは偽装できるので、いたずらの抑止は
+// 回数制限と「一覧にある名前だけ」に任せ、確かな数はサーバー側で数えた値（s_ で始まる名前）で見る。
+function hostNames(req) {
+  const out = [];
+  for (const h of [req.headers["x-forwarded-host"], req.headers.host]) {
+    for (const part of String(h || "").split(",")) {
+      const v = part.trim().toLowerCase();
+      if (v) out.push(v);
+    }
+  }
+  return out;
+}
+
 function fromOtherSite(req) {
+  const site = req.headers["sec-fetch-site"];
+  if (typeof site === "string" && site && site !== "same-origin") return true;
   const origin = req.headers.origin;
   if (!origin || typeof origin !== "string") return false;
   try {
-    const host = req.headers["x-forwarded-host"] || req.headers.host;
-    return new URL(origin).host !== host;
+    return !hostNames(req).includes(new URL(origin).host.toLowerCase());
   } catch {
     return true;
   }

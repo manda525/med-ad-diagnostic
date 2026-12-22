@@ -51,9 +51,13 @@ export default async function handler(req, res) {
     }
   }
 
-  // 有料プラン（サブスク）の支払い。通知は再送されることがあるので、イベントIDにつき1回だけ数える。
-  if (event.type === "checkout.session.completed" && event.data.object && event.data.object.mode === "subscription") {
-    await bumpOnce(event.id, "s_pro_paid");
+  // 有料プラン（サブスク）の支払い済み。支払いが済んだ通知だけを数える（後払い型で未払いのまま届く completed は数えず、
+  // あとから届く async_payment_succeeded で数える）。通知は再送されるので、支払い画面（セッション）1件につき1回。
+  if (event.type === "checkout.session.completed" || event.type === "checkout.session.async_payment_succeeded") {
+    const s = event.data.object;
+    if (s && s.mode === "subscription" && s.payment_status === "paid" && s.id) {
+      await bumpOnce(`pro:${s.id}`, "s_pro_paid");
+    }
   }
 
   switch (event.type) {
