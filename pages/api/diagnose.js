@@ -7,6 +7,8 @@
 import { verifyToken } from "../../lib/entitlement";
 import { getStripe } from "../../lib/stripe";
 import { buildPrompt, OUTPUT_SCHEMA, RULE_VER, RULE_COUNT } from "../../lib/engine";
+import { classifyFailure } from "../../lib/failure";
+import { bump } from "../../lib/funnel";
 import {
   reserveQuota,
   releaseQuota,
@@ -26,6 +28,10 @@ const EFFORT = process.env.DIAGNOSE_EFFORT || "medium";
 // プラットフォーム側で打ち切られる前に自分で止め、利用者に意味のある応答を返すための予算。
 // maxDuration より短くしておかないと、504 だけが返って理由が分からなくなる。
 const REQUEST_BUDGET_MS = 280_000;
+
+// 利用状況の集計（回数だけ）。失敗の種類は画面と同じ分類（lib/failure.js）で数える。
+// bump は例外を出さない。数えられなくても診断の応答は変わらない。
+const countFail = (status) => bump("s_dx_fail", classifyFailure({ status }).kind);
 
 async function isProRequest(req) {
   const payload = verifyToken(req.headers["x-entitlement-token"]);
@@ -48,6 +54,7 @@ export default async function handler(req, res) {
   // 既定値へフォールバックすると利用枠の判定が骨抜きになるため、停止する。
   if (!isSecretConfigured()) {
     console.error("APP_TOKEN_SECRET is not set — refusing to serve diagnoses");
+    await countFail(503);
     return res.status(503).json({
       error: "サーバー設定が未完了のため、現在ご利用いただけません。しばらくしてからお試しください。",
     });
@@ -62,6 +69,7 @@ export default async function handler(req, res) {
   // AI を呼ぶ前に枠を予約する。失敗したら finally 相当の経路で戻す。
   const quota = await reserveQuota({ visitorId, ip, pro });
   if (!quota.allowed) {
+    await countFail(quota.status);
     return res.status(quota.status).json({
       error: quota.error,
       requireUpgrade: quota.requireUpgrade,
@@ -72,6 +80,7 @@ export default async function handler(req, res) {
   // 予約を戻したうえで応答する（AI が結果を返せなかった場合に回数を減らさない）
   const failWith = async (status, payload) => {
     await releaseQuota(reservation);
+    await countFail(status);
     return res.status(status).json(payload);
   };
 
@@ -158,6 +167,9 @@ export default async function handler(req, res) {
 
     // ここまで来たら成功。予約はそのまま消費として確定させる。
     const usage = quota.usage;
+    // 利用状況の集計（回数だけ）。区分は、その訪問者の何回目の診断か（n1 の回数が「診断した人」の延べ数になる）
+    const nth = Math.min(5, Math.max(1, Number(usage && usage.used) || 1));
+    await bump("s_dx_ok", pro ? "pro" : `n${nth}`);
 
     return res.status(200).json({
       analysis,

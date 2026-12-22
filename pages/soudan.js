@@ -3,6 +3,7 @@ import Link from "next/link";
 import { useCallback, useEffect, useState } from "react";
 import { HhShell, Tip } from "../components/HhShell";
 import s from "../styles/hh.module.css";
+import { track } from "../lib/track";
 
 // 薬のリスト整理（AI一次整理）。薬剤師が設計したプロンプトで、費用と制度の観点だけを整理する。
 // 無料枠は薬機レーダーの診断と共通（訪問者あたり1日5回・24時間で復活）。
@@ -130,6 +131,7 @@ export default function Soudan() {
   };
 
   const upgrade = async () => {
+    track("pro_click", "soudan"); // 利用状況の集計（回数だけ）。ボタンは2026-09-24から画面に出していない
     setCheckoutBusy(true);
     setErr("");
     try {

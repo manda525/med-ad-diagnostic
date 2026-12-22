@@ -4,9 +4,10 @@
 import { getStripe } from "../../../lib/stripe";
 import { getStore } from "../../../lib/requestStore";
 import {
-  normalizeId, reconcilePayment, toPublicView, SuperviseError,
+  normalizeId, reconcilePayment, toPublicView, paidAtMs, SuperviseError,
 } from "../../../lib/superviseRequest";
 import { fail, withinLimit, tooMany } from "../../../lib/superviseApi";
+import { countSupervisePaid } from "../../../lib/funnel";
 
 export default async function handler(req, res) {
   res.setHeader("Cache-Control", "no-store");
@@ -28,6 +29,12 @@ export default async function handler(req, res) {
       try { stripe = getStripe(); } catch { /* 鍵が無ければ照会しない */ }
       if (stripe) record = await reconcilePayment({ store, stripe, record });
     }
+    // 利用状況の集計：支払い済みを依頼1件につき1回数える（印で二重には数えない）。
+    // ここで受付済みに変えたときだけでなく、一度でも支払い済みになった依頼は開くたびに呼ぶ
+    // （確認中・納品済みに進んだ後でも）。通知の側で数え損ねていても、この画面を開いたときに取り戻せる。
+    // 数える日は「開いた日」でなく「支払い済みになった日」。後から取り戻しても、その日の件数に入る。
+    const paidMs = paidAtMs(record);
+    if (paidMs) await countSupervisePaid(record.id, { now: paidMs, sessionId: record.sessionId, retry: false });
     return res.status(200).json(toPublicView(record));
   } catch (e) {
     return fail(res, e);

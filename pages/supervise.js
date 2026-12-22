@@ -5,6 +5,7 @@ import {
   STATUS, STATUS_LABEL, isTerminal, yen, buildSubject, buildMetaLines, buildApplyText, buildMailto,
 } from "../lib/supervise";
 import { getStorage, readLocal, getLocal, removeLocal } from "../lib/superviseLocal";
+import { track } from "../lib/track";
 import { RADAR_CSS, RADAR_FONT_HREF } from "../components/radarTheme";
 
 // 監修の依頼の状況ページ。/supervise?id=SV-XXXX-XXXX-XXXX
@@ -155,6 +156,7 @@ export default function SupervisePage() {
 
   const copyAndOpenMail = useCallback(async () => {
     if (!apply) return;
+    track("sup_mail_click", "status"); // 利用状況の集計（回数だけ）
     let ok = false;
     try {
       if (navigator.clipboard && window.isSecureContext) {
@@ -171,6 +173,7 @@ export default function SupervisePage() {
 
   const resumePayment = useCallback(async () => {
     if (!view || payBusy) return;
+    track("sup_resume_click", "status"); // 利用状況の集計（回数だけ）
     setPayBusy(true);
     setPayError("");
     try {

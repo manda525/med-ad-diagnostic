@@ -6,6 +6,7 @@ import { getBaseUrl } from "../../../lib/baseUrl";
 import { getStore } from "../../../lib/requestStore";
 import { createRequest, isLiveKeyOutsideProduction } from "../../../lib/superviseRequest";
 import { fail, withinLimit, tooMany } from "../../../lib/superviseApi";
+import { bump } from "../../../lib/funnel";
 
 export default async function handler(req, res) {
   res.setHeader("Cache-Control", "no-store");
@@ -21,6 +22,7 @@ export default async function handler(req, res) {
     const store = getStore();
     if (!(await withinLimit(req, store, "create", 8, 3600))) throw tooMany();
     const out = await createRequest({ store, stripe: getStripe(), body: req.body, baseUrl: getBaseUrl(req) });
+    await bump("s_sup_created"); // 利用状況の集計（回数だけ）
     return res.status(200).json(out);
   } catch (e) {
     return fail(res, e);

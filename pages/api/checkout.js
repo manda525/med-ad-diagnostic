@@ -1,5 +1,6 @@
 import { getStripe } from "../../lib/stripe";
 import { getBaseUrl } from "../../lib/baseUrl";
+import { bump } from "../../lib/funnel";
 
 const PRICE_BY_PLAN = {
   individual: process.env.STRIPE_PRICE_INDIVIDUAL,
@@ -40,7 +41,10 @@ export default async function handler(req, res) {
       cancel_url: `${baseUrl}${back}?checkout=cancel`,
       allow_promotion_codes: true,
       locale: "ja",
+      // このアプリが作った有料プランの支払い画面だと、通知の側で見分けるための目印（利用状況の集計用）
+      metadata: { kind: "pro", plan: String(plan) },
     });
+    await bump("s_pro_checkout", String(plan)); // 利用状況の集計（回数だけ）
     return res.status(200).json({ url: session.url });
   } catch (e) {
     console.error("checkout error:", e);

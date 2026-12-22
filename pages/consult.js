@@ -1,5 +1,6 @@
 import Head from "next/head";
 import Link from "next/link";
+import { track } from "../lib/track";
 
 const CONTACT_EMAIL = "masa@med-ad-masa.com";
 const LINE_URL = "https://lin.ee/7GlM6CT";
@@ -57,10 +58,11 @@ export default function Consult() {
             <a
               href={`mailto:${CONTACT_EMAIL}?subject=広告監修・コンサルティングのご相談&body=【ご相談内容】%0A%0A【業種・商材】%0A%0A【媒体】%0A%0A【ご希望・ご予算感】`}
               style={styles.mailBtn}
+              onClick={() => track("consult_mail_click", "consult")}
             >
               📧 メールで相談
             </a>
-            <a href={LINE_URL} target="_blank" rel="noopener noreferrer" style={styles.lineBtn}>
+            <a href={LINE_URL} target="_blank" rel="noopener noreferrer" style={styles.lineBtn} onClick={() => track("line_click", "consult")}>
               💬 LINEで相談
             </a>
           </div>
