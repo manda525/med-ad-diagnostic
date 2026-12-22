@@ -226,6 +226,19 @@ await t("数え損なったときに印だけ残らない（再送が来たら�
   assert.equal(await F.bumpOnce("cs_retry", "s_pro_paid", undefined, { store: flaky, now: NOON }), false); // さらに再送
   assert.equal(await get(inner, "mad:fn:2026-12-22:s_pro_paid"), 1);
 });
+await t("印は元の値のまま保存しない（支払い画面のIDは、一方向に変換した値だけを持つ）", async () => {
+  const sessionId = "cs_" + "live" + "_a1B2c3D4e5F6g7H8i9J0";
+  const key = F.markKeyFor(sessionId);
+  assert.match(key, /^mad:fn:seen:[0-9a-f]{32}$/);
+  assert.ok(!key.includes("cs_"));
+  assert.equal(F.markKeyFor(sessionId), key);
+  assert.notEqual(F.markKeyFor(sessionId + "x"), key);
+  const seenKeys = [];
+  const spy = { available: () => true, incrOnce: async (markKey) => { seenKeys.push(markKey); return true; } };
+  await F.bumpOnce(`pro:${sessionId}`, "s_pro_paid", undefined, { store: spy });
+  assert.equal(seenKeys.length, 1);
+  assert.ok(!seenKeys[0].includes(sessionId));
+});
 await t("印つきでも、区分のある出来事は合計と区分の両方を1回だけ増やす", async () => {
   const store = F.createMemoryFunnelStore();
   await F.bumpOnce("m1", "s_pro_checkout", "individual", { store, now: NOON });
@@ -322,11 +335,14 @@ await t("診断→監修カード→依頼のボタン→依頼の作成→支�
   for (let i = 0; i < 5; i++) await F.bump("sup_mail_click", "status", o);
   const { funnel, events } = await F.readFunnel({ store, days: 1, now: NOON });
   assert.equal(events.sup_mail_click.total, 13);
-  assert.deepEqual(funnel.map((s) => s.count), [40, 20, 4, 2, 1]);
+  // 段に入るボタンは、カードの「依頼してお支払いへ」だけ（メールで申し込むボタンは依頼を作らないので別に返す）
+  assert.deepEqual(funnel.map((s) => s.key), ["diagnosed", "card_seen", "pay_click", "request_created", "paid"]);
+  assert.deepEqual(funnel.map((s) => s.count), [40, 20, 3, 2, 1]);
   assert.deepEqual(funnel.map((s) => s.source), ["server", "client", "client", "server", "server"]);
+  assert.equal((await F.readFunnel({ store, days: 1, now: NOON })).mailClicks, 1);
   assert.equal(funnel[0].ofPrev, null);
   assert.equal(funnel[1].ofPrev, 0.5);
-  assert.equal(funnel[2].ofPrev, 0.2);
+  assert.equal(funnel[2].ofPrev, 0.15);
   assert.equal(funnel[4].ofFirst, 1 / 40);
 });
 await t("前の段が0件なら割合は出さない（0で割らない）", async () => {
@@ -388,8 +404,11 @@ await t("加算は1往復（EVAL・キーの数・キー・期限）、読むの
     const once = commands.filter((c) => c[0] === "EVAL" && c[1].includes("'NX'"));
     assert.equal(once.length, 2, "印つきは1回の呼び出しにつき1往復");
     // キーは「印、数えるキー…」、引数は「印の期限（30日）、回数の期限（400日）」
-    assert.deepEqual(once[0].slice(2), ["2", "mad:fn:seen:evt_R", "mad:fn:2026-12-22:s_pro_paid", String(30 * 86400), String(400 * 86400)]);
-    assert.equal(ttl.get("mad:fn:seen:evt_R"), String(30 * 86400));
+    const markKey = F.markKeyFor("evt_R");
+    assert.deepEqual(once[0].slice(2), ["2", markKey, "mad:fn:2026-12-22:s_pro_paid", String(30 * 86400), String(400 * 86400)]);
+    assert.equal(ttl.get(markKey), String(30 * 86400));
+    // 保存先へ送るどの命令にも、印の元の値（支払い画面のIDなど）は載らない
+    assert.ok(!commands.some((c) => JSON.stringify(c).includes("evt_R")), "印の元の値を保存先へ送っている");
     assert.equal(ttl.get("mad:fn:2026-12-22:s_pro_paid"), String(400 * 86400));
     assert.ok(!commands.some((c) => c[0] === "SET"), "印だけを先に付ける命令は送らない");
     const out = await F.readFunnel({ days: 92, now: NOON });

@@ -498,15 +498,19 @@ export default function DiagnosticV2() {
     if (!res?.analysis || !freshResult.current) return undefined;
     const el = applyRef.current;
     if (!el || typeof IntersectionObserver === "undefined") return undefined;
+    // 端が少し見えただけでは数えない。カードの35%以上が見えたとき（カードが画面より長い端末では、
+    // 画面の高さの半分以上をカードが占めたとき）に1回数える。isIntersecting は1pxでも true になるので使わない。
+    const seenEnough = (en) =>
+      en.intersectionRatio >= 0.35 || en.intersectionRect.height >= (window.innerHeight || 0) * 0.5;
     const io = new IntersectionObserver((entries) => {
-      if (entries.some((en) => en.isIntersecting)) {
+      if (entries.some(seenEnough)) {
         io.disconnect();
         if (freshResult.current) {
           freshResult.current = false;
           track("sup_seen");
         }
       }
-    }, { threshold: 0.35 });
+    }, { threshold: [0.1, 0.2, 0.35, 0.5] });
     io.observe(el);
     return () => io.disconnect();
   }, [res]);

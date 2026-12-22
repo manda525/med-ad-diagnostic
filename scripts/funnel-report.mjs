@@ -15,6 +15,11 @@ function takeFlag(name) {
   const i = args.indexOf(`--${name}`);
   if (i === -1) return undefined;
   const v = args[i + 1];
+  // 値の書き忘れ（--days --daily など）で、次の指定を値として飲み込まない
+  if (v === undefined || v.startsWith("--")) {
+    console.error(`--${name} には値が要ります。`);
+    process.exit(1);
+  }
   args.splice(i, 2);
   return v;
 }
@@ -31,10 +36,24 @@ const daily = takeSwitch("daily");
 const asJson = takeSwitch("json");
 const token = process.env.SUPERVISE_ADMIN_TOKEN;
 
+if (args.length > 0) {
+  console.error(`分からない指定です: ${args.join(" ")}`);
+  process.exit(1);
+}
 if (!token) {
   console.error("SUPERVISE_ADMIN_TOKEN が設定されていません。");
   process.exit(1);
 }
+
+// 運営用のトークンを送るので、宛先を確かめる。https だけを許す（手元の確認用に localhost の http は通す）。
+let target;
+try { target = new URL(base); } catch { target = null; }
+const isLocal = target && ["localhost", "127.0.0.1", "[::1]"].includes(target.hostname);
+if (!target || !(target.protocol === "https:" || (target.protocol === "http:" && isLocal))) {
+  console.error(`接続先が https ではありません: ${base}（トークンを送らずに止めました）`);
+  process.exit(1);
+}
+console.error(`接続先: ${target.origin}`);
 
 const res = await fetch(`${base}/api/funnel?days=${days}`, { headers: { Authorization: `Bearer ${token}` } });
 const body = await res.json().catch(() => ({}));
@@ -79,7 +98,7 @@ const padEnd = (s, n) => String(s) + " ".repeat(Math.max(0, n - width(s)));
 const padStart = (s, n) => " ".repeat(Math.max(0, n - width(s))) + String(s);
 const pct = (v) => (v == null ? "―" : `${(v * 100).toFixed(1)}%`);
 
-const { days: dayList, events, funnel } = body;
+const { days: dayList, events, funnel, mailClicks } = body;
 console.log(`薬機レーダー 利用状況（${dayList[0]} 〜 ${dayList[dayList.length - 1]}・${dayList.length}日・日本時間）\n`);
 
 console.log("診断から支払いまで");
@@ -92,6 +111,7 @@ const ratio = (a, b) => (b > 0 ? pct(a / b) : "―");
 const dx = stepOf("diagnosed").count, made = stepOf("request_created").count, paid = stepOf("paid").count;
 console.log(`\n  確かな比（サーバーが数えた件数どうし）： 依頼を作った÷診断できた ${ratio(made, dx)} ／ 支払いが済んだ÷依頼を作った ${ratio(paid, made)} ／ 支払いが済んだ÷診断できた ${ratio(paid, dx)}`);
 console.log("  （画面）の段は画面から届いた回数。取りこぼしがあり、同じ人が2回押せば2になる。段の間の割合は目安で、100%を超えることがある。");
+console.log(`  段に入れていない申込の入口：カードの「支払いは後で（メールで申し込む）」 ${mailClicks ?? 0} 回（依頼は作られない。届いたかはメールで確かめる）`);
 
 console.log("\n出来事ごとの回数");
 for (const [name, row] of Object.entries(events)) {
@@ -104,8 +124,9 @@ for (const [name, row] of Object.entries(events)) {
 if (daily) {
   const names = Object.keys(events).filter((n) => events[n].total > 0);
   console.log("\n日ごと（回数が0でないものだけ）");
-  console.log(`  ${padEnd("日付", 12)}${names.map((n) => padStart(n, 16)).join("")}`);
+  const col = (n) => Math.max(8, n.length + 2); // 名前の長さに合わせる（長い名前で列がずれないように）
+  console.log(`  ${padEnd("日付", 12)}${names.map((n) => padStart(n, col(n))).join("")}`);
   dayList.forEach((d, i) => {
-    console.log(`  ${padEnd(d, 12)}${names.map((n) => padStart(events[n].byDay[i], 16)).join("")}`);
+    console.log(`  ${padEnd(d, 12)}${names.map((n) => padStart(events[n].byDay[i], col(n))).join("")}`);
   });
 }
