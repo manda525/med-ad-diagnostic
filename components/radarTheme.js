@@ -290,6 +290,49 @@ main.rd-main { max-width:none; padding:0; min-height:0; }
 .rd .hist-warn { font-size:13px; font-weight:700; color:var(--danger); line-height:1.7; padding:10px 0 0; flex-basis:100%; }
 .rd .link-btn.danger { color:var(--danger); }
 
+/* ---------- 監修の依頼（支払い・依頼状況 /supervise） ---------- */
+.rd .copy.sup-err { color:var(--danger); font-weight:700; }
+.rd .sv-vh { position:absolute; width:1px; height:1px; overflow:hidden; clip:rect(0 0 0 0); white-space:nowrap; }
+.rd .sv-col { max-width:760px; display:flex; flex-direction:column; gap:20px; padding-top:clamp(28px,4vw,56px); }
+.rd .sv-h1 { font-family:var(--serif); font-weight:600; color:var(--vial); font-feature-settings:"palt";
+  font-size:clamp(28px,3.4vw,40px); line-height:1.35; letter-spacing:.05em; }
+.rd .sv-lead { font-size:13.5px; color:var(--ink3); line-height:1.8; margin-top:8px; }
+.rd .sv-msg { font-size:13.5px; color:var(--ink3); }
+.rd label.blk-h { display:block; }
+.rd .sv-form { display:flex; gap:10px; flex-wrap:wrap; margin:12px 0 12px; }
+.rd input.sv-id { flex:1 1 220px; min-width:0; min-height:48px; padding:8px 12px; border:1px solid var(--line2); background:var(--sheet); color:var(--ink);
+  font-family:var(--mono); font-size:16px; letter-spacing:.04em; outline:none; caret-color:var(--signal); }
+.rd input.sv-id::placeholder { color:#636f6a; opacity:1; }
+.rd input.sv-id:focus { border-color:var(--vial); }
+.rd .sv-list { margin-top:10px; }
+.rd .sv-row { display:flex; align-items:baseline; gap:2px 16px; flex-wrap:wrap; width:100%; min-height:48px; padding:11px 0; border-top:1px solid var(--line); text-align:left; }
+.rd .sv-rid { font-family:var(--mono); font-size:14.5px; font-weight:500; letter-spacing:.04em; color:var(--vial); text-decoration:underline; text-underline-offset:5px; text-decoration-thickness:1px; }
+.rd .sv-row:hover .sv-rid { color:var(--signal); }
+.rd .sv-rmeta { font-size:12.5px; color:var(--ink3); }
+.rd .sv-k { color:var(--vial); }
+.rd .sv-idv { font-family:var(--mono); font-size:22px; font-weight:500; letter-spacing:.04em; line-height:1.6; color:var(--ink); overflow-wrap:anywhere; }
+.rd .sv-state { display:flex; align-items:center; gap:2px 16px; flex-wrap:wrap; margin-top:6px; }
+.rd .sv-badge { font-size:13px; font-weight:700; line-height:1.7; padding:1px 12px; border:1px solid var(--acc-bd); background:var(--acc-bg); color:var(--vial); }
+.rd .sv-badge.cancelled { background:var(--danger-bg); border-color:var(--danger-bd); color:var(--danger); }
+.rd .sv-upd { font-size:12.5px; color:var(--ink3); }
+.rd .link-btn:disabled { color:var(--ink3); text-decoration:none; cursor:default; }
+.rd .sv-steps { list-style:none; margin:8px 0 0; padding:0; }
+.rd .sv-steps li { position:relative; display:flex; align-items:baseline; gap:4px 14px; flex-wrap:wrap; padding:11px 0; border-top:1px solid var(--line); }
+.rd .sv-steps .n { font-family:var(--mono); font-size:12.5px; letter-spacing:.08em; color:var(--line2); flex:none; width:2.2em; }
+.rd .sv-steps .t { font-size:14.5px; color:var(--ink3); line-height:1.7; }
+.rd .sv-steps li.done .n { color:var(--vial); font-family:var(--jp); font-weight:700; letter-spacing:0; }
+.rd .sv-steps li.done .t { color:var(--ink); }
+.rd .sv-steps li.cur .n { color:var(--signal); }
+.rd .sv-steps li.cur .t { color:var(--ink); font-weight:700; }
+.rd .sv-steps .at { font-family:var(--mono); font-variant-numeric:tabular-nums; font-size:12px; color:var(--ink3); margin-left:auto; white-space:nowrap; }
+.rd .sv-dl { display:grid; grid-template-columns:8.5em 1fr; margin:8px 0 0; }
+.rd .sv-dl dt, .rd .sv-dl dd { padding:10px 0; border-top:1px solid var(--line); font-size:14px; line-height:1.7; }
+.rd .sv-dl dt:first-of-type, .rd .sv-dl dt:first-of-type + dd { border-top:0; }
+.rd .sv-dl dt { font-size:13px; color:var(--ink3); letter-spacing:.04em; }
+.rd .sv-dl dd.total { font-weight:700; }
+.rd .sv-note { font-size:12.5px; color:var(--ink3); line-height:1.8; }
+.rd .blk > .sv-note { margin-top:10px; padding-top:6px; border-top:1px solid var(--line); }
+
 /* ---------- フッター ---------- */
 .rd.rd-ft { background:var(--vial-deep); color:#e3eee9; padding:48px 0 0; }
 .rd-ft .ft-grid { display:grid; grid-template-columns:5fr 4fr 3fr; gap:clamp(28px,4vw,64px); padding-bottom:40px; }
