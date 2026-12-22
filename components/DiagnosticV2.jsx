@@ -958,7 +958,7 @@ export default function DiagnosticV2() {
                   </p>
                   <div className="acts">
                     <button type="button" className="btn btn-fill btn-sm" onClick={handleSuperviseCheckout} disabled={supBusy}>
-                      {supBusy ? "お支払い画面を開いています…" : <>依頼してお支払いへ（税込 <span className="num">¥{yen(supPrice.total)}</span>）</>}
+                      {supBusy ? "お支払い画面を開いています…" : `依頼してお支払いへ（税込 ¥${yen(supPrice.total)}）`}
                     </button>
                     <a className="btn btn-rule btn-sm" href={superviseMailto} onClick={handleSuperviseApply}>
                       支払いは後で（メールで申し込む）
