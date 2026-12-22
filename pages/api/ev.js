@@ -41,6 +41,8 @@ function hostNames(req) {
   return out;
 }
 
+// 画面と受け口が同じオリジンにある前提。画面を別のサブドメインに置く構成にしたら、ここを見直す
+// （same-site の送信も捨てるので、そのままだと画面の回数が0になる）。
 function fromOtherSite(req) {
   const site = req.headers["sec-fetch-site"];
   if (typeof site === "string" && site && site !== "same-origin") return true;

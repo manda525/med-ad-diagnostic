@@ -153,6 +153,9 @@ await t("本番だけが mad:fn: に数える。プレビュー・開発・手�
   assert.equal(F.keyPrefix({ VERCEL_ENV: "development" }), "mad:fn:development:");
   assert.equal(F.keyPrefix({}), "mad:fn:local:");
   assert.equal(F.keyPrefix({ VERCEL_ENV: "x:y z" }), "mad:fn:local:"); // 知らない値をキーに入れない
+  assert.equal(F.scopeName({ VERCEL_ENV: "production" }), "production");
+  assert.equal(F.scopeName({}), "local");
+  assert.equal((await F.readFunnel({ store: F.createMemoryFunnelStore(), days: 1, now: NOON })).scope, "local");
 });
 await t("同じ保存先でも、プレビューの数は本番の集計に出ない。印も環境ごと", async () => {
   const store = F.createMemoryFunnelStore();

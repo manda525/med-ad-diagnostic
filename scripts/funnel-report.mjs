@@ -69,7 +69,8 @@ console.error(`接続先: ${target.origin}`);
 
 let res;
 try {
-  res = await fetch(`${base}/api/funnel?days=${days}`, { headers: { Authorization: `Bearer ${token}` } });
+  // 転送は追いかけない（確かめた宛先とは別の所へ、トークンを付けたまま行かないように）
+  res = await fetch(`${base}/api/funnel?days=${days}`, { headers: { Authorization: `Bearer ${token}` }, redirect: "error" });
 } catch (e) {
   console.error(`失敗（接続できません）: ${(e && e.cause && e.cause.code) || (e && e.message) || e}`);
   process.exit(2);
@@ -120,8 +121,9 @@ const padEnd = (s, n) => String(s) + " ".repeat(Math.max(0, n - width(s)));
 const padStart = (s, n) => " ".repeat(Math.max(0, n - width(s))) + String(s);
 const pct = (v) => (v == null ? "―" : `${(v * 100).toFixed(1)}%`);
 
-const { days: dayList, events, funnel, mailClicks, people, testPayments } = body;
-console.log(`薬機レーダー 利用状況（${dayList[0]} 〜 ${dayList[dayList.length - 1]}・${dayList.length}日・日本時間）\n`);
+const { days: dayList, events, funnel, mailClicks, people, testPayments, scope } = body;
+const scopeLabel = { production: "本番", preview: "プレビュー", development: "開発", local: "手元" }[scope] || "不明";
+console.log(`薬機レーダー 利用状況（${scopeLabel}・${dayList[0]} 〜 ${dayList[dayList.length - 1]}・${dayList.length}日・日本時間）\n`);
 
 console.log("診断から支払いまで");
 for (const step of funnel) {
@@ -138,8 +140,12 @@ console.log("  「のべ」は人数ではない。同じ人が別の日にま�
 console.log("  薬のリスト整理（/soudan）を先に使った人と有料プランの利用者は入らない（少なめ）。Cookie を返さないクライアントは毎回入る（多め）。");
 console.log("  （画面）の段は画面から届いた回数。取りこぼしがあり、同じ人が2回押せば2になる。");
 console.log("  「支払いが済んだ」は、あとから増えることがある（数え損ねた分を、依頼の状況の画面が開かれたときに、受付済みに変わった日の件数として足す）。この集計を入れる前の日は、依頼を作った数を数えていない。");
-console.log("  出るのは接続先の環境の件数だけ（本番なら本番だけ。プレビューや手元の試しは別の欄）。Stripe のテスト用の支払い画面での支払いは、本番では数えない。");
-if (testPayments) console.log("  ※ いま本番の Stripe はテスト用の鍵。支払いの段（支払いが済んだ）は数えていないので、0 は「支払いが無い」の意味ではない。");
+if (scope === "production") {
+  console.log("  本番の件数だけを出している（プレビューや手元の試しは別の欄）。Stripe のテスト用の支払い画面での支払いは数えていない。");
+  if (testPayments) console.log("  ※ いま本番の Stripe はテスト用の鍵。支払いの段（支払いが済んだ）は数えていないので、0 は「支払いが無い」の意味ではない。");
+} else {
+  console.log(`  ※ これは本番ではなく「${scopeLabel}」の件数。試しの診断・依頼・テスト用の支払いを数えたもの。`);
+}
 console.log(`  段に入れていない申込の入口：カードの「支払いは後で（メールで申し込む）」 ${mailClicks ?? 0} 回（依頼は作られない。届いたかはメールで確かめる）`);
 
 console.log("\n出来事ごとの回数");
