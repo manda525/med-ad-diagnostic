@@ -45,7 +45,8 @@ export default async function handler(req, res) {
         // 利用状況の集計：依頼1件につき1回数える。受付済みに変えたのがこの通知でなくても呼ぶ
         // （印で二重には数えない）。ここで数え損ねても通知は 200 で返す（集計のために再送させない）。
         // そのときは、利用者が依頼の状況の画面を開いたときに取り戻す。
-        if (r.ok && r.handled) await countSupervisePaid(r.id);
+        // 支払い済みにならなかった依頼（支払いより先に取消にされていた等）は数えない。
+        if (r.ok && r.handled && r.paidAtMs) await countSupervisePaid(r.id, { now: r.paidAtMs });
       } catch (e) {
         console.error("[webhook] supervise payment store error:", e.message);
         return res.status(500).json({ error: "Store unavailable" });

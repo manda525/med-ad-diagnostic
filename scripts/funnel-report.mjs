@@ -126,12 +126,13 @@ for (const step of funnel) {
 const stepOf = (key) => funnel.find((s) => s.key === key) || { count: 0 };
 const ratio = (a, b) => (b > 0 ? pct(a / b) : "―");
 const who = Number(people) || 0, made = stepOf("request_created").count, paid = stepOf("paid").count;
-console.log(`\n  診断した人の目安（訪問者ごとの1回目の診断・サーバー） ${who}`);
-console.log(`  診断した人に対する件数の比： 依頼を作った ${ratio(made, who)} ／ 支払いが済んだ ${ratio(paid, who)}　　依頼を作ったうち支払いが済んだ ${ratio(paid, made)}`);
+console.log(`\n  診断した人・のべ（訪問者ごとの1回目の診断。同じ人も24時間たつと数え直す・サーバー） ${who}`);
+console.log(`  診断した人（のべ）に対する件数の比： 依頼を作った ${ratio(made, who)} ／ 支払いが済んだ ${ratio(paid, who)}　　依頼を作ったうち支払いが済んだ ${ratio(paid, made)}`);
 console.log("  比は「同じ期間の件数どうし」で、同じ人・同じ依頼を追った数ではない（前の期間に作った依頼の支払いも混ざる）。件数が少ないうちは大きく揺れ、100%を超えることがある。");
-console.log("  診断した人は、訪問者を Cookie で見分け、最初の利用から24時間で数え直した数。日付の区切りと合わないので、7日以上の範囲で読む。");
+console.log("  「のべ」は人数ではない。同じ人が別の日にまた診断すれば、その日ごとに1と数える（14日なら最大14）。区切りは最初の利用から24時間で、日付とは合わない。7日以上の範囲で読む。");
 console.log("  薬のリスト整理（/soudan）を先に使った人と有料プランの利用者は入らない（少なめ）。Cookie を返さないクライアントは毎回入る（多め）。");
 console.log("  （画面）の段は画面から届いた回数。取りこぼしがあり、同じ人が2回押せば2になる。");
+console.log("  「支払いが済んだ」は、あとから増えることがある（数え損ねた分を、依頼の状況の画面が開かれたときに、支払った日の件数として足す）。この集計を入れる前の日は、依頼を作った数を数えていない。");
 console.log(`  段に入れていない申込の入口：カードの「支払いは後で（メールで申し込む）」 ${mailClicks ?? 0} 回（依頼は作られない。届いたかはメールで確かめる）`);
 
 console.log("\n出来事ごとの回数");

@@ -3,7 +3,7 @@
 import { getStripe } from "../../../lib/stripe";
 import { getBaseUrl } from "../../../lib/baseUrl";
 import { getStore } from "../../../lib/requestStore";
-import { resumeCheckout, isLiveKeyOutsideProduction } from "../../../lib/superviseRequest";
+import { resumeCheckout, isLiveKeyOutsideProduction, paidAtMs } from "../../../lib/superviseRequest";
 import { fail, withinLimit, tooMany } from "../../../lib/superviseApi";
 import { bump, countSupervisePaid } from "../../../lib/funnel";
 
@@ -22,7 +22,7 @@ export default async function handler(req, res) {
     const { id } = req.body || {};
     // 利用状況の集計（回数だけ）。開き直そうとした時点で支払い済みが見つかったら、ここで1回数える。
     const out = await resumeCheckout({
-      store, stripe: getStripe(), id, baseUrl: getBaseUrl(req), onPaid: (paid) => countSupervisePaid(paid.id),
+      store, stripe: getStripe(), id, baseUrl: getBaseUrl(req), onPaid: (paid) => countSupervisePaid(paid.id, { now: paidAtMs(paid) || undefined }),
     });
     // 支払い画面を実際に開き直したときだけ数える（支払い済み・取消済みで画面を出さなかったときは数えない）
     if (out && out.url) await bump("s_sup_resume");

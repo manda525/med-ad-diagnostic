@@ -82,7 +82,7 @@ const evReq = (body, over = {}) => ({
 });
 // ローカルのメモリ保存（getFunnelStore が返す実体）を毎回まっさらにする
 const freshGlobal = () => { delete globalThis.__madFunnelMemoryStore; return F.getFunnelStore(); };
-const today = F.jstDay();
+const today = () => F.jstDay(); // 検査のたびに取り直す（日本時間0時をまたいでも落ちない）
 
 // ============================================================================
 section("名前と区分の一覧");
@@ -268,6 +268,18 @@ await t("印つきの加算は、1回目が失敗したら1度だけやり直す
     assert.equal(await F.countSupervisePaid("SV-RETRY-0002", o), true);   // 通知の再送などで取り戻す
   } finally { console.error = quiet; }
   assert.equal(await get(inner, "mad:fn:2026-12-22:s_sup_paid"), 2);
+});
+await t("やり直しなし（retry: false）を指定したら、失敗しても1回しか試さない", async () => {
+  const inner = F.createMemoryFunnelStore();
+  let calls = 0;
+  const down = { ...inner, incrOnce: async () => { calls++; throw new Error("down"); } };
+  const quiet = console.error; console.error = () => {};
+  try {
+    assert.equal(await F.countSupervisePaid("SV-NORETRY-01", { store: down, now: NOON, retry: false }), false);
+    assert.equal(calls, 1);
+    assert.equal(await F.countSupervisePaid("SV-NORETRY-01", { store: down, now: NOON }), false);
+    assert.equal(calls, 3);
+  } finally { console.error = quiet; }
 });
 await t("印つきでも、区分のある出来事は合計と区分の両方を1回だけ増やす", async () => {
   const store = F.createMemoryFunnelStore();
@@ -456,6 +468,15 @@ await t("加算は1往復（EVAL・キーの数・キー・期限）、読むの
     const mgets = commands.filter((c) => c[0] === "MGET");
     assert.ok(mgets.length > 1, "92日ぶんは分けて読む");
     assert.ok(mgets.every((c) => c.length - 1 <= 400));
+    // 読んだ数が合わない応答（null・短い配列）は、詰めてずらさずに失敗にする
+    const okFetch = globalThis.fetch;
+    for (const bad of [null, ["1"]]) {
+      globalThis.fetch = async (url, init) => (JSON.parse(init.body)[0] === "MGET"
+        ? { ok: true, json: async () => ({ result: bad }) }
+        : okFetch(url, init));
+      await assert.rejects(() => F.readFunnel({ days: 2, now: NOON }), /unexpected reply/);
+    }
+    globalThis.fetch = okFetch;
   } finally {
     globalThis.fetch = realFetch;
     delete process.env.UPSTASH_REDIS_REST_URL;
@@ -471,8 +492,8 @@ await t("一覧にある名前は 204 で数える", async () => {
   assert.equal(res.statusCode, 204);
   assert.ok(res.ended);
   assert.equal(res.body, undefined);
-  assert.equal(await get(store, `mad:fn:${today}:sup_pay_click`), 1);
-  assert.equal(await get(store, `mad:fn:${today}:sup_pay_click:card`), 1);
+  assert.equal(await get(store, `mad:fn:${today()}:sup_pay_click`), 1);
+  assert.equal(await get(store, `mad:fn:${today()}:sup_pay_click:card`), 1);
 });
 await t("一覧に無い名前・サーバーだけの名前は 204 で捨てる", async () => {
   const store = freshGlobal();
@@ -488,7 +509,7 @@ await t("本文が文字列で届いても読める（sendBeacon が text/plain 
   await call(H.ev, evReq(JSON.stringify({ name: "pdf_save" }), { headers: { "x-forwarded-for": "10.7.2.1" } }));
   await call(H.ev, evReq("not json", { headers: { "x-forwarded-for": "10.7.2.1" } }));
   await call(H.ev, evReq("x".repeat(5000), { headers: { "x-forwarded-for": "10.7.2.1" } }));
-  assert.equal(await get(store, `mad:fn:${today}:pdf_save`), 1);
+  assert.equal(await get(store, `mad:fn:${today()}:pdf_save`), 1);
 });
 await t("POST 以外は 405", async () => {
   const res = await call(H.ev, evReq({ name: "dx_ok" }, { method: "GET" }));
@@ -498,29 +519,29 @@ await t("よそのサイトから送られたもの（Origin のホストが違�
   const store = freshGlobal();
   await call(H.ev, evReq({ name: "dx_ok" }, { headers: { "x-forwarded-for": "10.7.3.1", origin: "https://evil.example" } }));
   await call(H.ev, evReq({ name: "dx_ok" }, { headers: { "x-forwarded-for": "10.7.3.1", origin: "not a url" } }));
-  assert.equal(await get(store, `mad:fn:${today}:dx_ok`), 0);
+  assert.equal(await get(store, `mad:fn:${today()}:dx_ok`), 0);
   await call(H.ev, evReq({ name: "dx_ok" }, { headers: { "x-forwarded-for": "10.7.3.1", origin: "https://radar.example" } }));
-  assert.equal(await get(store, `mad:fn:${today}:dx_ok`), 1);
+  assert.equal(await get(store, `mad:fn:${today()}:dx_ok`), 1);
 });
 await t("ブラウザが別サイト発と申告した要求（Sec-Fetch-Site）は数えない。same-origin は数える", async () => {
   const store = freshGlobal();
   for (const site of ["cross-site", "same-site", "none"]) {
     await call(H.ev, evReq({ name: "dx_ok" }, { headers: { "x-forwarded-for": "10.7.3.2", "sec-fetch-site": site } }));
   }
-  assert.equal(await get(store, `mad:fn:${today}:dx_ok`), 0);
+  assert.equal(await get(store, `mad:fn:${today()}:dx_ok`), 0);
   await call(H.ev, evReq({ name: "dx_ok" }, { headers: { "x-forwarded-for": "10.7.3.2", "sec-fetch-site": "same-origin", origin: "https://radar.example" } }));
-  assert.equal(await get(store, `mad:fn:${today}:dx_ok`), 1);
+  assert.equal(await get(store, `mad:fn:${today()}:dx_ok`), 1);
 });
 await t("転送ホストが複数の値で届いても、自分のホスト名なら数える（大文字小文字も区別しない）", async () => {
   const store = freshGlobal();
   await call(H.ev, evReq({ name: "dx_ok" }, { headers: {
     "x-forwarded-for": "10.7.3.3", host: "internal.local", "x-forwarded-host": "Radar.Example, proxy.internal", origin: "https://radar.example",
   } }));
-  assert.equal(await get(store, `mad:fn:${today}:dx_ok`), 1);
+  assert.equal(await get(store, `mad:fn:${today()}:dx_ok`), 1);
   await call(H.ev, evReq({ name: "dx_ok" }, { headers: {
     "x-forwarded-for": "10.7.3.3", host: "internal.local", "x-forwarded-host": "radar.example, proxy.internal", origin: "https://other.example",
   } }));
-  assert.equal(await get(store, `mad:fn:${today}:dx_ok`), 1);
+  assert.equal(await get(store, `mad:fn:${today()}:dx_ok`), 1);
 });
 await t("同じIPからは1時間に120回まで数える。別のIPは別枠", async () => {
   const store = freshGlobal();
@@ -528,9 +549,9 @@ await t("同じIPからは1時間に120回まで数える。別のIPは別枠", 
     const res = await call(H.ev, evReq({ name: "dx_run", dim: "n1" }, { headers: { "x-forwarded-for": "10.7.4.1" } }));
     assert.equal(res.statusCode, 204);
   }
-  assert.equal(await get(store, `mad:fn:${today}:dx_run`), 120);
+  assert.equal(await get(store, `mad:fn:${today()}:dx_run`), 120);
   await call(H.ev, evReq({ name: "dx_run", dim: "n1" }, { headers: { "x-forwarded-for": "10.7.4.2" } }));
-  assert.equal(await get(store, `mad:fn:${today}:dx_run`), 121);
+  assert.equal(await get(store, `mad:fn:${today()}:dx_run`), 121);
 });
 await t("APP_TOKEN_SECRET が無いときは数えず、204 を返す（落ちない）", async () => {
   const store = freshGlobal();
@@ -540,7 +561,7 @@ await t("APP_TOKEN_SECRET が無いときは数えず、204 を返す（落ち�
     const res = await call(H.ev, evReq({ name: "dx_ok" }, { headers: { "x-forwarded-for": "10.7.5.1" } }));
     assert.equal(res.statusCode, 204);
   } finally { process.env.APP_TOKEN_SECRET = keep; }
-  assert.equal(await get(store, `mad:fn:${today}:dx_ok`), 0);
+  assert.equal(await get(store, `mad:fn:${today()}:dx_ok`), 0);
 });
 await t("保存先が無い（Vercel 上で Upstash なし）ときも 204", async () => {
   process.env.VERCEL_ENV = "production";

@@ -684,6 +684,19 @@ await t("運営が「確認中」へ進めた後でも、状況の画面で取�
   const c = await dayIndex();
   assert.equal(c.byDay[c.at], a.byDay[a.at]);              // もう一度開いても増えない
 });
+await t("支払いより先に取消にされた依頼は、あとから支払いの通知が届いても支払い済みに数えない", async () => {
+  const mk = await call(H.create, req({ body: SAMPLE, headers: { "x-forwarded-for": "10.9.8.4" } }));
+  const store = Store.getStore();
+  const rec = await store.get(mk.body.id);
+  await store.update(rec.id, (r) => ({ ...r, status: "cancelled", history: [...r.history, { status: "cancelled", at: new Date().toISOString() }] }));
+  fs1.pay(rec.sessionId);
+  const before = await fnCount("s_sup_paid");
+  const res = await hook({ id: "evt_cancelled_1", type: "checkout.session.completed", data: { object: fs1.sessions.get(rec.sessionId) } });
+  assert.equal(res.statusCode, 200);
+  assert.equal((await store.get(rec.id)).status, "cancelled");
+  await call(H.status, req({ method: "GET", query: { id: rec.id }, headers: { "x-forwarded-for": "10.9.8.4" } }));
+  assert.equal(await fnCount("s_sup_paid"), before);
+});
 await t("支払い待ちのままの依頼は、状況の画面を開いても支払い済みに数えない", async () => {
   const mk = await call(H.create, req({ body: SAMPLE, headers: { "x-forwarded-for": "10.9.8.5" } }));
   const before = await fnCount("s_sup_paid");
