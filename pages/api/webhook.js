@@ -1,7 +1,7 @@
 import { getStripe } from "../../lib/stripe";
 import { getStore } from "../../lib/requestStore";
 import { handlePaidSession } from "../../lib/superviseRequest";
-import { bumpOnce, countSupervisePaid } from "../../lib/funnel";
+import { bumpOnce, countSupervisePaid, paymentsAreTest } from "../../lib/funnel";
 
 export const config = { api: { bodyParser: false } };
 
@@ -61,7 +61,8 @@ export default async function handler(req, res) {
   if (event.type === "checkout.session.completed" || event.type === "checkout.session.async_payment_succeeded") {
     const s = event.data.object;
     const ours = s && s.mode === "subscription" && s.metadata && s.metadata.kind === "pro";
-    if (ours && s.payment_status === "paid" && s.id) {
+    // 本番で Stripe がテスト用の鍵のあいだは数えない（試しの支払いを本番の件数に入れない）。
+    if (ours && s.payment_status === "paid" && s.id && !paymentsAreTest()) {
       await bumpOnce(`pro:${s.id}`, "s_pro_paid");
     }
   }

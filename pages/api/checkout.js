@@ -42,9 +42,9 @@ export default async function handler(req, res) {
       allow_promotion_codes: true,
       locale: "ja",
       // このアプリが作った有料プランの支払い画面だと、通知の側で見分けるための目印（利用状況の集計用）
-      metadata: { kind: "pro", plan },
+      metadata: { kind: "pro", plan: String(plan) },
     });
-    await bump("s_pro_checkout", plan); // 利用状況の集計（回数だけ）
+    await bump("s_pro_checkout", String(plan)); // 利用状況の集計（回数だけ）
     return res.status(200).json({ url: session.url });
   } catch (e) {
     console.error("checkout error:", e);

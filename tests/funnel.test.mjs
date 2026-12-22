@@ -82,7 +82,7 @@ const evReq = (body, over = {}) => ({
 });
 // ローカルのメモリ保存（getFunnelStore が返す実体）を毎回まっさらにする
 const freshGlobal = () => { delete globalThis.__madFunnelMemoryStore; return F.getFunnelStore(); };
-const today = () => F.jstDay(); // 検査のたびに取り直す（日本時間0時をまたいでも落ちない）
+const today = () => F.jstDay(); // 検査のたびに取り直す（数える瞬間と読む瞬間の間で日本時間0時をまたぐ場合だけは落ちる）
 
 // ============================================================================
 section("名前と区分の一覧");
@@ -105,25 +105,25 @@ await t("一覧にある名前は、名前のキーを1つ増やす", async () =
   const store = F.createMemoryFunnelStore();
   assert.equal(await F.bump("dx_ok", undefined, { store, now: NOON }), true);
   assert.equal(await F.bump("dx_ok", undefined, { store, now: NOON }), true);
-  assert.equal(await get(store, "mad:fn:2026-12-22:dx_ok"), 2);
+  assert.equal(await get(store, "mad:fn:local:2026-12-22:dx_ok"), 2);
 });
 await t("一覧にある区分は、名前の合計と区分の両方を増やす", async () => {
   const store = F.createMemoryFunnelStore();
   await F.bump("dx_fail", "timeout", { store, now: NOON });
-  assert.equal(await get(store, "mad:fn:2026-12-22:dx_fail"), 1);
-  assert.equal(await get(store, "mad:fn:2026-12-22:dx_fail:timeout"), 1);
+  assert.equal(await get(store, "mad:fn:local:2026-12-22:dx_fail"), 1);
+  assert.equal(await get(store, "mad:fn:local:2026-12-22:dx_fail:timeout"), 1);
 });
 await t("一覧に無い区分は区分だけ捨て、名前の合計には数える", async () => {
   const store = F.createMemoryFunnelStore();
-  assert.deepEqual(F.keysFor("sup_pay_click", "footer", NOON), ["mad:fn:2026-12-22:sup_pay_click"]);
+  assert.deepEqual(F.keysFor("sup_pay_click", "footer", NOON), ["mad:fn:local:2026-12-22:sup_pay_click"]);
   // ほかの出来事の区分を借りても通らない
-  assert.deepEqual(F.keysFor("sup_pay_click", "timeout", NOON), ["mad:fn:2026-12-22:sup_pay_click"]);
+  assert.deepEqual(F.keysFor("sup_pay_click", "timeout", NOON), ["mad:fn:local:2026-12-22:sup_pay_click"]);
   // 区分に原稿やメールのような文字列を入れてもキーにならない
-  assert.deepEqual(F.keysFor("dx_run", "someone@example.com", NOON), ["mad:fn:2026-12-22:dx_run"]);
-  assert.deepEqual(F.keysFor("dx_run", { x: 1 }, NOON), ["mad:fn:2026-12-22:dx_run"]);
+  assert.deepEqual(F.keysFor("dx_run", "someone@example.com", NOON), ["mad:fn:local:2026-12-22:dx_run"]);
+  assert.deepEqual(F.keysFor("dx_run", { x: 1 }, NOON), ["mad:fn:local:2026-12-22:dx_run"]);
   await F.bump("sup_pay_click", "footer", { store, now: NOON });
-  assert.equal(await get(store, "mad:fn:2026-12-22:sup_pay_click"), 1);
-  assert.equal(await get(store, "mad:fn:2026-12-22:sup_pay_click:footer"), 0);
+  assert.equal(await get(store, "mad:fn:local:2026-12-22:sup_pay_click"), 1);
+  assert.equal(await get(store, "mad:fn:local:2026-12-22:sup_pay_click:footer"), 0);
 });
 await t("サーバーだけが数える名前（s_ で始まる）は、画面から送れる一覧に入っていない", () => {
   for (const n of Object.keys(F.SERVER_EVENTS)) {
@@ -133,13 +133,67 @@ await t("サーバーだけが数える名前（s_ で始まる）は、画面�
   for (const n of Object.keys(F.CLIENT_EVENTS)) assert.ok(!n.startsWith("s_"), n);
 });
 await t("キーに入るのは日付・名前・区分だけ（人や原稿に結びつく値の入る場所が無い）", () => {
-  const re = /^mad:fn:\d{4}-\d{2}-\d{2}:[a-z_]+(:[a-z0-9]+)?$/;
+  const re = /^mad:fn:local:\d{4}-\d{2}-\d{2}:[a-z_]+(:[a-z0-9]+)?$/;
   for (const [name, dims] of Object.entries({ ...F.CLIENT_EVENTS, ...F.SERVER_EVENTS })) {
     for (const dim of [undefined, ...dims]) for (const k of F.keysFor(name, dim, NOON)) assert.match(k, re);
   }
 });
 
 // ============================================================================
+section("環境ごとに欄を分ける");
+const withEnv = async (vars, fn) => {
+  const keep = {};
+  for (const [k, v] of Object.entries(vars)) { keep[k] = process.env[k]; if (v === undefined) delete process.env[k]; else process.env[k] = v; }
+  try { return await fn(); }
+  finally { for (const [k, v] of Object.entries(keep)) { if (v === undefined) delete process.env[k]; else process.env[k] = v; } }
+};
+await t("本番だけが mad:fn: に数える。プレビュー・開発・手元は別の頭", async () => {
+  assert.equal(F.keyPrefix({ VERCEL_ENV: "production" }), "mad:fn:");
+  assert.equal(F.keyPrefix({ VERCEL_ENV: "preview" }), "mad:fn:preview:");
+  assert.equal(F.keyPrefix({ VERCEL_ENV: "development" }), "mad:fn:development:");
+  assert.equal(F.keyPrefix({}), "mad:fn:local:");
+  assert.equal(F.keyPrefix({ VERCEL_ENV: "x:y z" }), "mad:fn:local:"); // 知らない値をキーに入れない
+});
+await t("同じ保存先でも、プレビューの数は本番の集計に出ない。印も環境ごと", async () => {
+  const store = F.createMemoryFunnelStore();
+  const o = { store, now: NOON };
+  await withEnv({ VERCEL_ENV: "preview" }, async () => {
+    await F.bump("s_dx_ok", "n1", o);
+    assert.equal(await F.countSupervisePaid("SV-ENV-0001", o), true);
+    assert.equal((await F.readFunnel({ store, days: 1, now: NOON })).events.s_dx_ok.total, 1);
+  });
+  await withEnv({ VERCEL_ENV: "production" }, async () => {
+    const out = await F.readFunnel({ store, days: 1, now: NOON });
+    assert.equal(out.events.s_dx_ok.total, 0);
+    assert.equal(out.events.s_sup_paid.total, 0);
+    await F.bump("s_dx_ok", "n1", o);
+    assert.equal(await get(store, "mad:fn:2026-12-22:s_dx_ok"), 1);
+    // プレビューで付いた印は、本番の同じ依頼IDを止めない
+    assert.equal(await F.countSupervisePaid("SV-ENV-0001", o), true);
+    assert.equal(await get(store, "mad:fn:2026-12-22:s_sup_paid"), 1);
+  });
+  assert.equal(await get(store, "mad:fn:preview:2026-12-22:s_dx_ok"), 1);
+});
+await t("本番で Stripe がテスト用の鍵のあいだは、支払い済みを数えない。本番の鍵に替えた後も数え直さない", async () => {
+  assert.equal(F.paymentsAreTest({ VERCEL_ENV: "production", STRIPE_SECRET_KEY: dummy("sk", "test", "abc").replace(/-/g, "_") }), true);
+  assert.equal(F.paymentsAreTest({ VERCEL_ENV: "production", STRIPE_SECRET_KEY: dummy("sk", "live", "abc").replace(/-/g, "_") }), false);
+  assert.equal(F.paymentsAreTest({ VERCEL_ENV: "preview", STRIPE_SECRET_KEY: dummy("sk", "test", "abc").replace(/-/g, "_") }), false);
+  assert.equal(F.paymentsAreTest({}), false);
+  const store = F.createMemoryFunnelStore();
+  const o = { store, now: NOON };
+  const testKey = ["sk", "test", "localcheck"].join("_");
+  const liveKey = ["sk", "live", "localcheck"].join("_");
+  await withEnv({ VERCEL_ENV: "production", STRIPE_SECRET_KEY: testKey }, async () => {
+    assert.equal(await F.countSupervisePaid("SV-TEST-0001", o), false);
+    assert.equal(await get(store, "mad:fn:2026-12-22:s_sup_paid"), 0);
+  });
+  await withEnv({ VERCEL_ENV: "production", STRIPE_SECRET_KEY: liveKey }, async () => {
+    assert.equal(await F.countSupervisePaid("SV-TEST-0001", o), false); // 試しの依頼は、あとで開いても数え直さない
+    assert.equal(await F.countSupervisePaid("SV-LIVE-0001", o), true);
+    assert.equal(await get(store, "mad:fn:2026-12-22:s_sup_paid"), 1);
+  });
+});
+
 section("日付は日本時間で切り替わる");
 await t("日本時間の23:59:59は当日、0:00:00は翌日", () => {
   assert.equal(F.jstDay(at("2026-12-22T14:59:59Z")), "2026-12-22");
@@ -153,8 +207,8 @@ await t("同じ出来事でも、日付が変われば別のキーに数える",
   const store = F.createMemoryFunnelStore();
   await F.bump("s_dx_ok", undefined, { store, now: at("2026-12-22T14:59:59Z") });
   await F.bump("s_dx_ok", undefined, { store, now: at("2026-12-22T15:00:00Z") });
-  assert.equal(await get(store, "mad:fn:2026-12-22:s_dx_ok"), 1);
-  assert.equal(await get(store, "mad:fn:2026-12-23:s_dx_ok"), 1);
+  assert.equal(await get(store, "mad:fn:local:2026-12-22:s_dx_ok"), 1);
+  assert.equal(await get(store, "mad:fn:local:2026-12-23:s_dx_ok"), 1);
 });
 
 // ============================================================================
@@ -202,7 +256,7 @@ await t("同じイベントIDは2回目から数えない。別のIDは数える
   assert.equal(await F.bumpOnce("evt_A", "s_pro_paid", undefined, { store, now: NOON }), true);
   assert.equal(await F.bumpOnce("evt_A", "s_pro_paid", undefined, { store, now: NOON }), false);
   assert.equal(await F.bumpOnce("evt_B", "s_pro_paid", undefined, { store, now: NOON }), true);
-  assert.equal(await get(store, "mad:fn:2026-12-22:s_pro_paid"), 2);
+  assert.equal(await get(store, "mad:fn:local:2026-12-22:s_pro_paid"), 2);
 });
 await t("印が空・名前が一覧に無いときは数えない", async () => {
   const store = F.createMemoryFunnelStore();
@@ -222,15 +276,15 @@ await t("数え損なったときに印だけ残らない（再送が来たら�
   try {
     assert.equal(await F.bumpOnce("cs_retry", "s_pro_paid", undefined, { store: flaky, now: NOON }), false);
   } finally { console.error = quiet; }
-  assert.equal(await get(inner, "mad:fn:2026-12-22:s_pro_paid"), 0);
+  assert.equal(await get(inner, "mad:fn:local:2026-12-22:s_pro_paid"), 0);
   assert.equal(await F.bumpOnce("cs_retry", "s_pro_paid", undefined, { store: flaky, now: NOON }), true);  // 再送
   assert.equal(await F.bumpOnce("cs_retry", "s_pro_paid", undefined, { store: flaky, now: NOON }), false); // さらに再送
-  assert.equal(await get(inner, "mad:fn:2026-12-22:s_pro_paid"), 1);
+  assert.equal(await get(inner, "mad:fn:local:2026-12-22:s_pro_paid"), 1);
 });
 await t("印は元の値のまま保存しない（支払い画面のIDは、一方向に変換した値だけを持つ）", async () => {
   const sessionId = "cs_" + "live" + "_a1B2c3D4e5F6g7H8i9J0";
   const key = F.markKeyFor(sessionId);
-  assert.match(key, /^mad:fn:seen:[0-9a-f]{32}$/);
+  assert.match(key, /^mad:fn:local:seen:[0-9a-f]{32}$/);
   assert.ok(!key.includes("cs_"));
   assert.equal(F.markKeyFor(sessionId), key);
   assert.notEqual(F.markKeyFor(sessionId + "x"), key);
@@ -247,7 +301,7 @@ await t("監修の支払い済み：依頼1件につき1回。どこから何度
   assert.equal(await F.countSupervisePaid("SV-AAAA-BBBB-CCCC", o), false);
   assert.equal(await F.countSupervisePaid("SV-AAAA-BBBB-DDDD", o), true);
   assert.equal(await F.countSupervisePaid("", o), false);
-  assert.equal(await get(store, "mad:fn:2026-12-22:s_sup_paid"), 2);
+  assert.equal(await get(store, "mad:fn:local:2026-12-22:s_sup_paid"), 2);
 });
 await t("印つきの加算は、1回目が失敗したら1度だけやり直す。2回とも失敗したら、次に呼ばれたとき取り戻せる", async () => {
   const inner = F.createMemoryFunnelStore();
@@ -264,10 +318,10 @@ await t("印つきの加算は、1回目が失敗したら1度だけやり直す
     assert.equal(calls, 1);
     failNext = 2;
     assert.equal(await F.countSupervisePaid("SV-RETRY-0002", o), false);  // 2回とも失敗
-    assert.equal(await get(inner, "mad:fn:2026-12-22:s_sup_paid"), 1);
+    assert.equal(await get(inner, "mad:fn:local:2026-12-22:s_sup_paid"), 1);
     assert.equal(await F.countSupervisePaid("SV-RETRY-0002", o), true);   // 通知の再送などで取り戻す
   } finally { console.error = quiet; }
-  assert.equal(await get(inner, "mad:fn:2026-12-22:s_sup_paid"), 2);
+  assert.equal(await get(inner, "mad:fn:local:2026-12-22:s_sup_paid"), 2);
 });
 await t("やり直しなし（retry: false）を指定したら、失敗しても1回しか試さない", async () => {
   const inner = F.createMemoryFunnelStore();
@@ -285,8 +339,8 @@ await t("印つきでも、区分のある出来事は合計と区分の両方�
   const store = F.createMemoryFunnelStore();
   await F.bumpOnce("m1", "s_pro_checkout", "individual", { store, now: NOON });
   await F.bumpOnce("m1", "s_pro_checkout", "individual", { store, now: NOON });
-  assert.equal(await get(store, "mad:fn:2026-12-22:s_pro_checkout"), 1);
-  assert.equal(await get(store, "mad:fn:2026-12-22:s_pro_checkout:individual"), 1);
+  assert.equal(await get(store, "mad:fn:local:2026-12-22:s_pro_checkout"), 1);
+  assert.equal(await get(store, "mad:fn:local:2026-12-22:s_pro_checkout:individual"), 1);
 });
 
 // ============================================================================
@@ -445,19 +499,19 @@ await t("加算は1往復（EVAL・キーの数・キー・期限）、読むの
     const ev = commands.filter((c) => c[0] === "EVAL");
     assert.equal(ev.length, 2);
     assert.ok(!ev[0][1].includes("'NX'"));
-    assert.deepEqual(ev[0].slice(2), ["2", "mad:fn:2026-12-22:sup_pay_click", "mad:fn:2026-12-22:sup_pay_click:card", String(400 * 86400)]);
-    assert.equal(ttl.get("mad:fn:2026-12-22:sup_pay_click"), String(400 * 86400));
+    assert.deepEqual(ev[0].slice(2), ["2", "mad:fn:local:2026-12-22:sup_pay_click", "mad:fn:local:2026-12-22:sup_pay_click:card", String(400 * 86400)]);
+    assert.equal(ttl.get("mad:fn:local:2026-12-22:sup_pay_click"), String(400 * 86400));
     assert.equal(await F.bumpOnce("evt_R", "s_pro_paid", undefined, { now: NOON }), true);
     assert.equal(await F.bumpOnce("evt_R", "s_pro_paid", undefined, { now: NOON }), false);
     const once = commands.filter((c) => c[0] === "EVAL" && c[1].includes("'NX'"));
     assert.equal(once.length, 2, "印つきは1回の呼び出しにつき1往復");
     // キーは「印、数えるキー…」、引数は「印の期限、回数の期限」（どちらも400日）
     const markKey = F.markKeyFor("evt_R");
-    assert.deepEqual(once[0].slice(2), ["2", markKey, "mad:fn:2026-12-22:s_pro_paid", String(400 * 86400), String(400 * 86400)]);
+    assert.deepEqual(once[0].slice(2), ["2", markKey, "mad:fn:local:2026-12-22:s_pro_paid", String(400 * 86400), String(400 * 86400)]);
     assert.equal(ttl.get(markKey), String(400 * 86400));
     // 保存先へ送るどの命令にも、印の元の値（支払い画面のIDなど）は載らない
     assert.ok(!commands.some((c) => JSON.stringify(c).includes("evt_R")), "印の元の値を保存先へ送っている");
-    assert.equal(ttl.get("mad:fn:2026-12-22:s_pro_paid"), String(400 * 86400));
+    assert.equal(ttl.get("mad:fn:local:2026-12-22:s_pro_paid"), String(400 * 86400));
     assert.ok(!commands.some((c) => c[0] === "SET"), "印だけを先に付ける命令は送らない");
     assert.equal(F.TTL_SEC, 400 * 86400);
     const out = await F.readFunnel({ days: 92, now: NOON });
@@ -492,8 +546,8 @@ await t("一覧にある名前は 204 で数える", async () => {
   assert.equal(res.statusCode, 204);
   assert.ok(res.ended);
   assert.equal(res.body, undefined);
-  assert.equal(await get(store, `mad:fn:${today()}:sup_pay_click`), 1);
-  assert.equal(await get(store, `mad:fn:${today()}:sup_pay_click:card`), 1);
+  assert.equal(await get(store, `mad:fn:local:${today()}:sup_pay_click`), 1);
+  assert.equal(await get(store, `mad:fn:local:${today()}:sup_pay_click:card`), 1);
 });
 await t("一覧に無い名前・サーバーだけの名前は 204 で捨てる", async () => {
   const store = freshGlobal();
@@ -509,7 +563,7 @@ await t("本文が文字列で届いても読める（sendBeacon が text/plain 
   await call(H.ev, evReq(JSON.stringify({ name: "pdf_save" }), { headers: { "x-forwarded-for": "10.7.2.1" } }));
   await call(H.ev, evReq("not json", { headers: { "x-forwarded-for": "10.7.2.1" } }));
   await call(H.ev, evReq("x".repeat(5000), { headers: { "x-forwarded-for": "10.7.2.1" } }));
-  assert.equal(await get(store, `mad:fn:${today()}:pdf_save`), 1);
+  assert.equal(await get(store, `mad:fn:local:${today()}:pdf_save`), 1);
 });
 await t("POST 以外は 405", async () => {
   const res = await call(H.ev, evReq({ name: "dx_ok" }, { method: "GET" }));
@@ -519,29 +573,29 @@ await t("よそのサイトから送られたもの（Origin のホストが違�
   const store = freshGlobal();
   await call(H.ev, evReq({ name: "dx_ok" }, { headers: { "x-forwarded-for": "10.7.3.1", origin: "https://evil.example" } }));
   await call(H.ev, evReq({ name: "dx_ok" }, { headers: { "x-forwarded-for": "10.7.3.1", origin: "not a url" } }));
-  assert.equal(await get(store, `mad:fn:${today()}:dx_ok`), 0);
+  assert.equal(await get(store, `mad:fn:local:${today()}:dx_ok`), 0);
   await call(H.ev, evReq({ name: "dx_ok" }, { headers: { "x-forwarded-for": "10.7.3.1", origin: "https://radar.example" } }));
-  assert.equal(await get(store, `mad:fn:${today()}:dx_ok`), 1);
+  assert.equal(await get(store, `mad:fn:local:${today()}:dx_ok`), 1);
 });
 await t("ブラウザが別サイト発と申告した要求（Sec-Fetch-Site）は数えない。same-origin は数える", async () => {
   const store = freshGlobal();
   for (const site of ["cross-site", "same-site", "none"]) {
     await call(H.ev, evReq({ name: "dx_ok" }, { headers: { "x-forwarded-for": "10.7.3.2", "sec-fetch-site": site } }));
   }
-  assert.equal(await get(store, `mad:fn:${today()}:dx_ok`), 0);
+  assert.equal(await get(store, `mad:fn:local:${today()}:dx_ok`), 0);
   await call(H.ev, evReq({ name: "dx_ok" }, { headers: { "x-forwarded-for": "10.7.3.2", "sec-fetch-site": "same-origin", origin: "https://radar.example" } }));
-  assert.equal(await get(store, `mad:fn:${today()}:dx_ok`), 1);
+  assert.equal(await get(store, `mad:fn:local:${today()}:dx_ok`), 1);
 });
 await t("転送ホストが複数の値で届いても、自分のホスト名なら数える（大文字小文字も区別しない）", async () => {
   const store = freshGlobal();
   await call(H.ev, evReq({ name: "dx_ok" }, { headers: {
     "x-forwarded-for": "10.7.3.3", host: "internal.local", "x-forwarded-host": "Radar.Example, proxy.internal", origin: "https://radar.example",
   } }));
-  assert.equal(await get(store, `mad:fn:${today()}:dx_ok`), 1);
+  assert.equal(await get(store, `mad:fn:local:${today()}:dx_ok`), 1);
   await call(H.ev, evReq({ name: "dx_ok" }, { headers: {
     "x-forwarded-for": "10.7.3.3", host: "internal.local", "x-forwarded-host": "radar.example, proxy.internal", origin: "https://other.example",
   } }));
-  assert.equal(await get(store, `mad:fn:${today()}:dx_ok`), 1);
+  assert.equal(await get(store, `mad:fn:local:${today()}:dx_ok`), 1);
 });
 await t("同じIPからは1時間に120回まで数える。別のIPは別枠", async () => {
   const store = freshGlobal();
@@ -549,9 +603,9 @@ await t("同じIPからは1時間に120回まで数える。別のIPは別枠", 
     const res = await call(H.ev, evReq({ name: "dx_run", dim: "n1" }, { headers: { "x-forwarded-for": "10.7.4.1" } }));
     assert.equal(res.statusCode, 204);
   }
-  assert.equal(await get(store, `mad:fn:${today()}:dx_run`), 120);
+  assert.equal(await get(store, `mad:fn:local:${today()}:dx_run`), 120);
   await call(H.ev, evReq({ name: "dx_run", dim: "n1" }, { headers: { "x-forwarded-for": "10.7.4.2" } }));
-  assert.equal(await get(store, `mad:fn:${today()}:dx_run`), 121);
+  assert.equal(await get(store, `mad:fn:local:${today()}:dx_run`), 121);
 });
 await t("APP_TOKEN_SECRET が無いときは数えず、204 を返す（落ちない）", async () => {
   const store = freshGlobal();
@@ -561,7 +615,7 @@ await t("APP_TOKEN_SECRET が無いときは数えず、204 を返す（落ち�
     const res = await call(H.ev, evReq({ name: "dx_ok" }, { headers: { "x-forwarded-for": "10.7.5.1" } }));
     assert.equal(res.statusCode, 204);
   } finally { process.env.APP_TOKEN_SECRET = keep; }
-  assert.equal(await get(store, `mad:fn:${today()}:dx_ok`), 0);
+  assert.equal(await get(store, `mad:fn:local:${today()}:dx_ok`), 0);
 });
 await t("保存先が無い（Vercel 上で Upstash なし）ときも 204", async () => {
   process.env.VERCEL_ENV = "production";
