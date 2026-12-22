@@ -30,7 +30,9 @@ function takeSwitch(name) {
   return true;
 }
 
-const base = (takeFlag("base") || process.env.SUPERVISE_BASE_URL || "https://med-ad-diagnostic.vercel.app").replace(/\/$/, "");
+const DEFAULT_BASE = "https://med-ad-diagnostic.vercel.app";
+const baseFlag = takeFlag("base");
+const base = (baseFlag || process.env.SUPERVISE_BASE_URL || DEFAULT_BASE).replace(/\/$/, "");
 const days = parseInt(takeFlag("days") || "14", 10) || 14;
 const daily = takeSwitch("daily");
 const asJson = takeSwitch("json");
@@ -53,12 +55,21 @@ if (!target || !(target.protocol === "https:" || (target.protocol === "http:" &&
   console.error(`接続先が https ではありません: ${base}（トークンを送らずに止めました）`);
   process.exit(1);
 }
+// 環境変数に残っていた宛先へ、気づかないままトークンを送らない。既定（本番）と手元以外は --base で明示する。
+if (!baseFlag && !isLocal && target.origin !== new URL(DEFAULT_BASE).origin) {
+  console.error(`接続先が既定と違います: ${target.origin}（SUPERVISE_BASE_URL）。ここへ送るなら --base で指定してください。トークンは送っていません。`);
+  process.exit(1);
+}
 console.error(`接続先: ${target.origin}`);
 
 const res = await fetch(`${base}/api/funnel?days=${days}`, { headers: { Authorization: `Bearer ${token}` } });
 const body = await res.json().catch(() => ({}));
 if (!res.ok) {
   console.error(`失敗 (${res.status}): ${body.error || res.statusText}`);
+  process.exit(2);
+}
+if (!Array.isArray(body.days) || body.days.length === 0 || !Array.isArray(body.funnel) || !body.events || typeof body.events !== "object") {
+  console.error("応答の形が違います（接続先が薬機レーダーの /api/funnel か確かめてください）。");
   process.exit(2);
 }
 if (asJson) {
@@ -98,19 +109,21 @@ const padEnd = (s, n) => String(s) + " ".repeat(Math.max(0, n - width(s)));
 const padStart = (s, n) => " ".repeat(Math.max(0, n - width(s))) + String(s);
 const pct = (v) => (v == null ? "―" : `${(v * 100).toFixed(1)}%`);
 
-const { days: dayList, events, funnel, mailClicks } = body;
+const { days: dayList, events, funnel, mailClicks, diagnoses } = body;
 console.log(`薬機レーダー 利用状況（${dayList[0]} 〜 ${dayList[dayList.length - 1]}・${dayList.length}日・日本時間）\n`);
 
 console.log("診断から支払いまで");
 for (const step of funnel) {
-  console.log(`  ${padEnd(step.label, 58)} ${padStart(step.count, 6)}   前の段の ${padStart(pct(step.ofPrev), 6)}   診断の ${padStart(pct(step.ofFirst), 6)}`);
+  console.log(`  ${padEnd(step.label, 58)} ${padStart(step.count, 6)}   前の段の ${padStart(pct(step.ofPrev), 6)}   診断した人の ${padStart(pct(step.ofFirst), 6)}`);
 }
-// 画面の段とサーバーの段は数え方が違う。確かな比（サーバーの段どうし）を別に出す。
+// どの段も回数で、同じ人・同じ依頼を追いかけた数ではない。読み違えないよう、比の意味を書いて出す。
 const stepOf = (key) => funnel.find((s) => s.key === key) || { count: 0 };
 const ratio = (a, b) => (b > 0 ? pct(a / b) : "―");
-const dx = stepOf("diagnosed").count, made = stepOf("request_created").count, paid = stepOf("paid").count;
-console.log(`\n  確かな比（サーバーが数えた件数どうし）： 依頼を作った÷診断できた ${ratio(made, dx)} ／ 支払いが済んだ÷依頼を作った ${ratio(paid, made)} ／ 支払いが済んだ÷診断できた ${ratio(paid, dx)}`);
-console.log("  （画面）の段は画面から届いた回数。取りこぼしがあり、同じ人が2回押せば2になる。段の間の割合は目安で、100%を超えることがある。");
+const people = stepOf("diagnosed_people").count, made = stepOf("request_created").count, paid = stepOf("paid").count;
+console.log(`\n  診断できた回数（サーバー） ${diagnoses ?? 0} 回。段の最初は、このうち訪問者ごとの1回目だけ（${people}）。`);
+console.log(`  サーバーが数えた件数どうしの比： 依頼を作った÷診断した人 ${ratio(made, people)} ／ 支払いが済んだ÷依頼を作った ${ratio(paid, made)} ／ 支払いが済んだ÷診断した人 ${ratio(paid, people)}`);
+console.log("  比は「同じ期間の件数どうし」で、同じ人・同じ依頼を追った数ではない（前の期間に作った依頼の支払いも混ざる）。件数が少ないうちは大きく揺れ、100%を超えることがある。");
+console.log("  （画面）の段は画面から届いた回数。取りこぼしがあり、同じ人が2回押せば2になる。");
 console.log(`  段に入れていない申込の入口：カードの「支払いは後で（メールで申し込む）」 ${mailClicks ?? 0} 回（依頼は作られない。届いたかはメールで確かめる）`);
 
 console.log("\n出来事ごとの回数");

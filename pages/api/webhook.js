@@ -1,7 +1,7 @@
 import { getStripe } from "../../lib/stripe";
 import { getStore } from "../../lib/requestStore";
 import { handlePaidSession } from "../../lib/superviseRequest";
-import { bump, bumpOnce } from "../../lib/funnel";
+import { bumpOnce, countSupervisePaid } from "../../lib/funnel";
 
 export const config = { api: { bodyParser: false } };
 
@@ -40,9 +40,11 @@ export default async function handler(req, res) {
     const session = event.data.object;
     if (session.metadata && session.metadata.kind === "supervise") {
       try {
-        // 支払い済みに変わったときだけ1回数える（利用状況の集計。通知が再送されても増えない）
-        const r = await handlePaidSession({ store: getStore(), session, onPaid: () => bump("s_sup_paid") });
+        const r = await handlePaidSession({ store: getStore(), session });
         if (!r.ok) console.error("[webhook] supervise payment not applied:", r.reason, r.id || "");
+        // 利用状況の集計：依頼1件につき1回数える。受付済みに変えたのがこの通知でなくても呼ぶ
+        // （印で二重には数えない。前に数え損ねていれば、通知の再送で取り戻せる）。
+        if (r.ok && r.handled) await countSupervisePaid(r.id);
       } catch (e) {
         console.error("[webhook] supervise payment store error:", e.message);
         return res.status(500).json({ error: "Store unavailable" });
@@ -53,9 +55,11 @@ export default async function handler(req, res) {
 
   // 有料プラン（サブスク）の支払い済み。支払いが済んだ通知だけを数える（後払い型で未払いのまま届く completed は数えず、
   // あとから届く async_payment_succeeded で数える）。通知は再送されるので、支払い画面（セッション）1件につき1回。
+  // 同じ Stripe アカウントのほかの商品の支払いを数えないよう、このアプリが付けた目印（metadata.kind）で見分ける。
   if (event.type === "checkout.session.completed" || event.type === "checkout.session.async_payment_succeeded") {
     const s = event.data.object;
-    if (s && s.mode === "subscription" && s.payment_status === "paid" && s.id) {
+    const ours = s && s.mode === "subscription" && s.metadata && s.metadata.kind === "pro";
+    if (ours && s.payment_status === "paid" && s.id) {
       await bumpOnce(`pro:${s.id}`, "s_pro_paid");
     }
   }

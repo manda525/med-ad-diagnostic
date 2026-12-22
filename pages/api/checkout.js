@@ -41,6 +41,8 @@ export default async function handler(req, res) {
       cancel_url: `${baseUrl}${back}?checkout=cancel`,
       allow_promotion_codes: true,
       locale: "ja",
+      // このアプリが作った有料プランの支払い画面だと、通知の側で見分けるための目印（利用状況の集計用）
+      metadata: { kind: "pro", plan },
     });
     await bump("s_pro_checkout", plan); // 利用状況の集計（回数だけ）
     return res.status(200).json({ url: session.url });

@@ -167,7 +167,9 @@ export default async function handler(req, res) {
 
     // ここまで来たら成功。予約はそのまま消費として確定させる。
     const usage = quota.usage;
-    await bump("s_dx_ok");
+    // 利用状況の集計（回数だけ）。区分は、その訪問者の何回目の診断か（n1 の回数が「診断した人」の延べ数になる）
+    const nth = Math.min(5, Math.max(1, Number(usage && usage.used) || 1));
+    await bump("s_dx_ok", pro ? "pro" : `n${nth}`);
 
     return res.status(200).json({
       analysis,

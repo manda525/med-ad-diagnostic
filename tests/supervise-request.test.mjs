@@ -621,9 +621,30 @@ await t("集計の保存先が壊れていても、依頼の作成と支払い�
     const res = await hook({ id: "evt_down_1", type: "checkout.session.completed", data: { object: fs1.sessions.get(rec.sessionId) } });
     assert.equal(res.statusCode, 200);
     assert.equal((await Store.getStore().get(rec.id)).status, "paid");
-    const sub = await hook({ id: "evt_down_2", type: "checkout.session.completed", data: { object: { id: "cs_sub_9", mode: "subscription", payment_status: "paid", metadata: {}, customer: "cus_8" } } });
+    const sub = await hook({ id: "evt_down_2", type: "checkout.session.completed", data: { object: { id: "cs_sub_9", mode: "subscription", payment_status: "paid", metadata: { kind: "pro" }, customer: "cus_8" } } });
     assert.equal(sub.statusCode, 200);
   } finally { console.error = quiet; globalThis.__madFunnelMemoryStore = keep; }
+});
+await t("支払い済みを数え損ねても（保存先の一時的な失敗）、通知の再送で取り戻す。取り戻した後は増えない", async () => {
+  const mk = await call(H.create, req({ body: SAMPLE, headers: { "x-forwarded-for": "10.9.8.7" } }));
+  const rec = await Store.getStore().get(mk.body.id);
+  fs1.pay(rec.sessionId);
+  const session = fs1.sessions.get(rec.sessionId);
+  const before = await fnCount("s_sup_paid");
+  const real = globalThis.__madFunnelMemoryStore;
+  globalThis.__madFunnelMemoryStore = { ...real, incrOnce: async () => { throw new Error("blip"); } };
+  const quiet = console.error; console.error = () => {};
+  try {
+    const res = await hook({ id: "evt_blip_1", type: "checkout.session.completed", data: { object: session } });
+    assert.equal(res.statusCode, 200);                                       // 支払いの反映は通る
+    assert.equal((await Store.getStore().get(rec.id)).status, "paid");
+  } finally { console.error = quiet; globalThis.__madFunnelMemoryStore = real; }
+  assert.equal(await fnCount("s_sup_paid"), before);                         // このときは数えられていない
+  await hook({ id: "evt_blip_1", type: "checkout.session.completed", data: { object: session } }); // 再送
+  assert.equal(await fnCount("s_sup_paid"), before + 1);
+  await hook({ id: "evt_blip_1", type: "checkout.session.completed", data: { object: session } });
+  await call(H.status, req({ method: "GET", query: { id: rec.id }, headers: { "x-forwarded-for": "10.9.8.7" } }));
+  assert.equal(await fnCount("s_sup_paid"), before + 1);
 });
 await t("支払いの通知で s_sup_paid が1増える。同じ通知の再送・その後の状況の照会では増えない", async () => {
   const mk = await call(H.create, req({ body: SAMPLE, headers: { "x-forwarded-for": "10.9.8.2" } }));
@@ -663,7 +684,7 @@ await t("署名が不正な通知・金額の合わない通知では増えな�
 });
 await t("有料プランの支払い済みは、支払い画面1件につき1回だけ s_pro_paid に数える", async () => {
   const before = await fnCount("s_pro_paid");
-  const paidSession = { id: "cs_sub_1", mode: "subscription", payment_status: "paid", metadata: {}, customer: "cus_9" };
+  const paidSession = { id: "cs_sub_1", mode: "subscription", payment_status: "paid", metadata: { kind: "pro", plan: "individual" }, customer: "cus_9" };
   const ev = { id: "evt_pro_1", type: "checkout.session.completed", data: { object: paidSession } };
   assert.equal((await hook(ev)).statusCode, 200);
   assert.equal((await hook(ev)).statusCode, 200); // 同じ通知の再送
@@ -674,9 +695,17 @@ await t("有料プランの支払い済みは、支払い画面1件につき1回
   await hook({ id: "evt_pro_2", type: "customer.subscription.created", data: { object: { id: "sub_2", customer: "cus_9" } } });
   assert.equal(await fnCount("s_pro_paid"), before + 1);
 });
+await t("このアプリの目印が無いサブスクの支払い（同じ Stripe アカウントのほかの商品）は数えない", async () => {
+  const before = await fnCount("s_pro_paid");
+  for (const metadata of [{}, { kind: "other-app" }, null]) {
+    const res = await hook({ id: "evt_other", type: "checkout.session.completed", data: { object: { id: `cs_other_${String(metadata && metadata.kind)}`, mode: "subscription", payment_status: "paid", metadata, customer: "cus_x" } } });
+    assert.equal(res.statusCode, 200);
+  }
+  assert.equal(await fnCount("s_pro_paid"), before);
+});
 await t("後払い型：未払いのまま届く完了の通知では数えず、あとから届く支払い成功の通知で数える", async () => {
   const before = await fnCount("s_pro_paid");
-  const s = { id: "cs_sub_late", mode: "subscription", payment_status: "unpaid", metadata: {}, customer: "cus_7" };
+  const s = { id: "cs_sub_late", mode: "subscription", payment_status: "unpaid", metadata: { kind: "pro" }, customer: "cus_7" };
   await hook({ id: "evt_late_1", type: "checkout.session.completed", data: { object: s } });
   assert.equal(await fnCount("s_pro_paid"), before);
   await hook({ id: "evt_late_2", type: "checkout.session.async_payment_succeeded", data: { object: { ...s, payment_status: "paid" } } });

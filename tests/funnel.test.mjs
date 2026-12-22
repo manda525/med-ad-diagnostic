@@ -239,6 +239,35 @@ await t("印は元の値のまま保存しない（支払い画面のIDは、一
   assert.equal(seenKeys.length, 1);
   assert.ok(!seenKeys[0].includes(sessionId));
 });
+await t("監修の支払い済み：依頼1件につき1回。どこから何度呼んでも増えない", async () => {
+  const store = F.createMemoryFunnelStore();
+  const o = { store, now: NOON };
+  assert.equal(await F.countSupervisePaid("SV-AAAA-BBBB-CCCC", o), true);
+  assert.equal(await F.countSupervisePaid("SV-AAAA-BBBB-CCCC", o), false);
+  assert.equal(await F.countSupervisePaid("SV-AAAA-BBBB-DDDD", o), true);
+  assert.equal(await F.countSupervisePaid("", o), false);
+  assert.equal(await get(store, "mad:fn:2026-12-22:s_sup_paid"), 2);
+});
+await t("監修の支払い済み：1回目が失敗したら1度だけやり直す。2回とも失敗したら、次に呼ばれたとき取り戻せる", async () => {
+  const inner = F.createMemoryFunnelStore();
+  let failNext = 0, calls = 0;
+  const flaky = { ...inner, incrOnce: async (...a) => { calls++; if (failNext > 0) { failNext--; throw new Error("blip"); } return inner.incrOnce(...a); } };
+  const o = { store: flaky, now: NOON };
+  const quiet = console.error; console.error = () => {};
+  try {
+    failNext = 1; calls = 0;
+    assert.equal(await F.countSupervisePaid("SV-RETRY-0001", o), true);   // 失敗→やり直しで数える
+    assert.equal(calls, 2);
+    calls = 0;
+    assert.equal(await F.countSupervisePaid("SV-RETRY-0001", o), false);  // もう数えてある→やり直さない
+    assert.equal(calls, 1);
+    failNext = 2;
+    assert.equal(await F.countSupervisePaid("SV-RETRY-0002", o), false);  // 2回とも失敗
+    assert.equal(await get(inner, "mad:fn:2026-12-22:s_sup_paid"), 1);
+    assert.equal(await F.countSupervisePaid("SV-RETRY-0002", o), true);   // 通知の再送などで取り戻す
+  } finally { console.error = quiet; }
+  assert.equal(await get(inner, "mad:fn:2026-12-22:s_sup_paid"), 2);
+});
 await t("印つきでも、区分のある出来事は合計と区分の両方を1回だけ増やす", async () => {
   const store = F.createMemoryFunnelStore();
   await F.bumpOnce("m1", "s_pro_checkout", "individual", { store, now: NOON });
@@ -321,10 +350,13 @@ await t("日数は1〜92に収める。数字でなければ14", () => {
   assert.equal(F.clampDays(undefined), 14);
   assert.equal(F.clampDays("9999"), 92);
 });
-await t("診断→監修カード→依頼のボタン→依頼の作成→支払い の件数と割合", async () => {
+await t("診断した人→監修カード→支払いへのボタン→依頼の作成→支払い の件数と割合", async () => {
   const store = F.createMemoryFunnelStore();
   const o = { store, now: NOON };
-  for (let i = 0; i < 40; i++) await F.bump("s_dx_ok", undefined, o);
+  // 診断は100回、そのうち訪問者ごとの1回目は40回（＝診断した人の延べ数）
+  for (let i = 0; i < 40; i++) await F.bump("s_dx_ok", "n1", o);
+  for (let i = 0; i < 35; i++) await F.bump("s_dx_ok", "n2", o);
+  for (let i = 0; i < 25; i++) await F.bump("s_dx_ok", "n3", o);
   for (let i = 0; i < 20; i++) await F.bump("sup_seen", undefined, o);
   for (let i = 0; i < 3; i++) await F.bump("sup_pay_click", "card", o);
   for (let i = 0; i < 1; i++) await F.bump("sup_mail_click", "card", o);
@@ -336,7 +368,9 @@ await t("診断→監修カード→依頼のボタン→依頼の作成→支�
   const { funnel, events } = await F.readFunnel({ store, days: 1, now: NOON });
   assert.equal(events.sup_mail_click.total, 13);
   // 段に入るボタンは、カードの「依頼してお支払いへ」だけ（メールで申し込むボタンは依頼を作らないので別に返す）
-  assert.deepEqual(funnel.map((s) => s.key), ["diagnosed", "card_seen", "pay_click", "request_created", "paid"]);
+  assert.deepEqual(funnel.map((s) => s.key), ["diagnosed_people", "card_seen", "pay_click", "request_created", "paid"]);
+  assert.equal(events.s_dx_ok.total, 100);
+  assert.equal((await F.readFunnel({ store, days: 1, now: NOON })).diagnoses, 100);
   assert.deepEqual(funnel.map((s) => s.count), [40, 20, 3, 2, 1]);
   assert.deepEqual(funnel.map((s) => s.source), ["server", "client", "client", "server", "server"]);
   assert.equal((await F.readFunnel({ store, days: 1, now: NOON })).mailClicks, 1);
@@ -547,11 +581,12 @@ const dx = async (mode, { body = { text: "見本の広告文" }, status, ip, coo
     });
   } finally { globalThis.fetch = realFetchDx; console.error = quiet; }
 };
+const nonZero = (dims) => Object.fromEntries(Object.entries(dims).filter(([, v]) => v.total).map(([k, v]) => [k, v.total]));
 const dxCounts = async (store) => {
   const { events } = await F.readFunnel({ store, days: 1 });
-  const fails = Object.fromEntries(Object.entries(events.s_dx_fail.dims).filter(([, v]) => v.total).map(([k, v]) => [k, v.total]));
-  return { ok: events.s_dx_ok.total, fail: events.s_dx_fail.total, fails };
+  return { ok: events.s_dx_ok.total, fail: events.s_dx_fail.total, fails: nonZero(events.s_dx_fail.dims) };
 };
+const dxNth = async (store) => nonZero((await F.readFunnel({ store, days: 1 })).events.s_dx_ok.dims);
 process.env.ANTHROPIC_API_KEY = dummy("fake", "ai", "value");
 await t("結果を返したら s_dx_ok が1増える（失敗の数は増えない）", async () => {
   const store = freshGlobal();
@@ -591,6 +626,18 @@ await t("無料枠を使い切ったあとの診断は limit に数える", asyn
   assert.equal(okCount, 5);
   assert.equal(last.statusCode, 402);
   assert.deepEqual(await dxCounts(store), { ok: 5, fail: 1, fails: { limit: 1 } });
+  // 同じ訪問者の5回は、1回目〜5回目に1つずつ入る（n1 が「診断した人」の数になる）
+  assert.deepEqual(await dxNth(store), { n1: 1, n2: 1, n3: 1, n4: 1, n5: 1 });
+  const { funnel } = await F.readFunnel({ store, days: 1 });
+  assert.equal(funnel[0].count, 1);
+});
+await t("別の訪問者の診断は、それぞれ1回目（n1）に数える。失敗して戻した回は数に入らない", async () => {
+  const store = freshGlobal();
+  await dx("ok"); await dx("ok"); await dx("ok");          // 3人が1回ずつ
+  const a = await dx("http", { status: 529, ip: "10.6.251.1" }); // 4人目は1回目が失敗（枠は戻る）
+  const cookie = String(a.headers["Set-Cookie"]).split(";")[0];
+  await dx("ok", { ip: "10.6.251.1", cookie });            // やり直しが、その人の1回目
+  assert.deepEqual(await dxNth(store), { n1: 4 });
 });
 await t("鍵が未設定（503）は config に数える", async () => {
   const store = freshGlobal();
@@ -632,11 +679,13 @@ const adminReq = (over = {}) => ({
 });
 await t("正しいトークンで、日付×名前の表と段ごとの件数が返る", async () => {
   const store = freshGlobal();
-  await F.bump("s_dx_ok", undefined, { store });
+  await F.bump("s_dx_ok", "n1", { store });
+  await F.bump("s_dx_ok", "n2", { store });
   const res = await call(H.funnel, adminReq({ query: { days: "3" } }));
   assert.equal(res.statusCode, 200);
   assert.equal(res.body.days.length, 3);
-  assert.equal(res.body.events.s_dx_ok.total, 1);
+  assert.equal(res.body.events.s_dx_ok.total, 2);
+  assert.equal(res.body.diagnoses, 2);
   assert.equal(res.body.funnel[0].count, 1);
   assert.equal(res.headers["Cache-Control"], "no-store");
 });

@@ -7,7 +7,7 @@ import {
   normalizeId, reconcilePayment, toPublicView, SuperviseError,
 } from "../../../lib/superviseRequest";
 import { fail, withinLimit, tooMany } from "../../../lib/superviseApi";
-import { bump } from "../../../lib/funnel";
+import { countSupervisePaid } from "../../../lib/funnel";
 
 export default async function handler(req, res) {
   res.setHeader("Cache-Control", "no-store");
@@ -28,7 +28,7 @@ export default async function handler(req, res) {
       let stripe = null;
       try { stripe = getStripe(); } catch { /* 鍵が無ければ照会しない */ }
       // 支払い済みに変わったときだけ1回数える（通知とどちらが先でも、依頼1件につき1回）
-      if (stripe) record = await reconcilePayment({ store, stripe, record, onPaid: () => bump("s_sup_paid") });
+      if (stripe) record = await reconcilePayment({ store, stripe, record, onPaid: (paid) => countSupervisePaid(paid.id) });
     }
     return res.status(200).json(toPublicView(record));
   } catch (e) {
