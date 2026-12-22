@@ -651,6 +651,46 @@ await t("通知の側で支払い済みを数え損ねても（保存先の一�
   await call(H.status, req({ method: "GET", query: { id: rec.id }, headers: { "x-forwarded-for": "10.9.8.7" } }));
   assert.equal(await fnCount("s_sup_paid"), before + 1);
 });
+await t("運営が「確認中」へ進めた後でも、状況の画面で取り戻す。数える日は、開いた日でなく支払い済みになった日", async () => {
+  const mk = await call(H.create, req({ body: SAMPLE, headers: { "x-forwarded-for": "10.9.8.6" } }));
+  const store = Store.getStore();
+  const rec = await store.get(mk.body.id);
+  fs1.pay(rec.sessionId);
+  const session = fs1.sessions.get(rec.sessionId);
+  // 通知の側は数え損ねる
+  const real = globalThis.__madFunnelMemoryStore;
+  globalThis.__madFunnelMemoryStore = { ...real, incrOnce: async () => { throw new Error("blip"); } };
+  const quiet = console.error; console.error = () => {};
+  try { await hook({ id: "evt_late_1", type: "checkout.session.completed", data: { object: session } }); }
+  finally { console.error = quiet; globalThis.__madFunnelMemoryStore = real; }
+  // 支払い済みになったのは3日前だったことにして、運営が確認中へ進める
+  const threeDaysAgo = Date.now() - 3 * 86400000;
+  await store.update(rec.id, (r) => ({
+    ...r,
+    status: "reviewing",
+    history: [...r.history.map((h) => (h.status === "paid" ? { ...h, at: new Date(threeDaysAgo).toISOString() } : h)), { status: "reviewing", at: new Date().toISOString() }],
+  }));
+  const dayIndex = async () => {
+    const out = await Funnel.readFunnel({ days: 5 });
+    return { byDay: out.events.s_sup_paid.byDay, at: out.days.indexOf(Funnel.jstDay(threeDaysAgo)), today: out.days.length - 1 };
+  };
+  const b = await dayIndex();
+  const seen = await call(H.status, req({ method: "GET", query: { id: rec.id }, headers: { "x-forwarded-for": "10.9.8.6" } }));
+  assert.equal(seen.body.status, "reviewing");
+  const a = await dayIndex();
+  assert.equal(a.byDay[a.at], b.byDay[b.at] + 1);          // 3日前の件数に入る
+  assert.equal(a.byDay[a.today], b.byDay[b.today]);        // 今日の件数は変わらない
+  await call(H.status, req({ method: "GET", query: { id: rec.id }, headers: { "x-forwarded-for": "10.9.8.6" } }));
+  const c = await dayIndex();
+  assert.equal(c.byDay[c.at], a.byDay[a.at]);              // もう一度開いても増えない
+});
+await t("支払い待ちのままの依頼は、状況の画面を開いても支払い済みに数えない", async () => {
+  const mk = await call(H.create, req({ body: SAMPLE, headers: { "x-forwarded-for": "10.9.8.5" } }));
+  const before = await fnCount("s_sup_paid");
+  const seen = await call(H.status, req({ method: "GET", query: { id: mk.body.id }, headers: { "x-forwarded-for": "10.9.8.5" } }));
+  assert.equal(seen.body.status, "awaiting_payment");
+  assert.equal(await fnCount("s_sup_paid"), before);
+});
 await t("支払いの通知で s_sup_paid が1増える。同じ通知の再送・その後の状況の照会では増えない", async () => {
   const mk = await call(H.create, req({ body: SAMPLE, headers: { "x-forwarded-for": "10.9.8.2" } }));
   const rec = await Store.getStore().get(mk.body.id);
