@@ -26,7 +26,7 @@ for (const k of ["UPSTASH_REDIS_REST_URL", "UPSTASH_REDIS_REST_TOKEN", "KV_REST_
 
 // import 先の指定（"./x" や "../../../lib/x"）を、展開先の .mjs に付け替える
 const LOCAL = ["supervise", "history", "entitlement", "usage", "requestStore", "superviseRequest",
-  "superviseLocal", "superviseApi", "baseUrl", "stripe"];
+  "superviseLocal", "superviseApi", "baseUrl", "stripe", "funnel"];
 function stage(src, dest) {
   let code = fs.readFileSync(path.join(root, src), "utf8");
   code = code.replace(/from "((?:\.\.\/)*(?:\.\/)?(?:lib\/)?)(\w+)"/g, (m, _p, name) =>
@@ -34,7 +34,7 @@ function stage(src, dest) {
   fs.writeFileSync(path.join(tmp, dest), code);
 }
 for (const n of ["supervise", "history", "entitlement", "usage", "requestStore", "superviseRequest",
-  "superviseLocal", "superviseApi", "baseUrl"]) stage(`lib/${n}.js`, `${n}.mjs`);
+  "superviseLocal", "superviseApi", "baseUrl", "funnel"]) stage(`lib/${n}.js`, `${n}.mjs`);
 // Stripe は偽物。本物の getStripe の代わりに、テストが差し込んだ偽物を返す
 fs.writeFileSync(path.join(tmp, "stripe.mjs"), "export function getStripe() { if (!globalThis.__fakeStripe) throw new Error('STRIPE_SECRET_KEY is not set'); return globalThis.__fakeStripe; }\n");
 for (const [file, dest] of [["create", "h_create"], ["resume", "h_resume"], ["status", "h_status"], ["admin", "h_admin"]]) {
@@ -47,6 +47,7 @@ const S = await load("supervise");
 const R = await load("superviseRequest");
 const Store = await load("requestStore");
 const Local = await load("superviseLocal");
+const Funnel = await load("funnel");
 const H = {
   create: (await load("h_create")).default,
   resume: (await load("h_resume")).default,
@@ -588,6 +589,87 @@ await t("保存先に書けないときは 500 を返す（Stripe が再送す�
     const res = await hook({ type: "checkout.session.completed", data: { object: session } });
     assert.equal(res.statusCode, 500);
   } finally { delete process.env.VERCEL_ENV; }
+});
+
+// ============================================================================
+section("利用状況の集計（依頼と支払いは、サーバーが1件につき1回数える）");
+const fnCount = async (name) => (await Funnel.readFunnel({ days: 1 })).events[name].total;
+await t("依頼を作ると s_sup_created が1増える。作れなかったときは増えない", async () => {
+  const before = await fnCount("s_sup_created");
+  const mk = await call(H.create, req({ body: SAMPLE, headers: { "x-forwarded-for": "10.9.8.1" } }));
+  assert.equal(mk.statusCode, 200);
+  assert.equal(await fnCount("s_sup_created"), before + 1);
+  const bad = await call(H.create, req({ body: { ...SAMPLE, length: 0 }, headers: { "x-forwarded-for": "10.9.8.1" } }));
+  assert.notEqual(bad.statusCode, 200);
+  assert.equal(await fnCount("s_sup_created"), before + 1);
+});
+await t("集計の保存先が壊れていても、依頼の作成と支払いの反映はそのまま通る", async () => {
+  const keep = globalThis.__madFunnelMemoryStore;
+  globalThis.__madFunnelMemoryStore = {
+    backend: "memory", available: () => true,
+    incr: async () => { throw new Error("counter is down"); },
+    once: async () => { throw new Error("counter is down"); },
+    mget: async (keys) => keys.map(() => 0),
+  };
+  const quiet = console.error; console.error = () => {};
+  try {
+    const mk = await call(H.create, req({ body: SAMPLE, headers: { "x-forwarded-for": "10.9.8.9" } }));
+    assert.equal(mk.statusCode, 200);
+    assert.match(mk.body.id, ID_RE);
+    const rec = await Store.getStore().get(mk.body.id);
+    fs1.pay(rec.sessionId);
+    const res = await hook({ id: "evt_down_1", type: "checkout.session.completed", data: { object: fs1.sessions.get(rec.sessionId) } });
+    assert.equal(res.statusCode, 200);
+    assert.equal((await Store.getStore().get(rec.id)).status, "paid");
+    const sub = await hook({ id: "evt_down_2", type: "checkout.session.completed", data: { object: { id: "cs_sub_9", mode: "subscription", metadata: {}, customer: "cus_8" } } });
+    assert.equal(sub.statusCode, 200);
+  } finally { console.error = quiet; globalThis.__madFunnelMemoryStore = keep; }
+});
+await t("支払いの通知で s_sup_paid が1増える。同じ通知の再送・その後の状況の照会では増えない", async () => {
+  const mk = await call(H.create, req({ body: SAMPLE, headers: { "x-forwarded-for": "10.9.8.2" } }));
+  const rec = await Store.getStore().get(mk.body.id);
+  fs1.pay(rec.sessionId);
+  const session = fs1.sessions.get(rec.sessionId);
+  const before = await fnCount("s_sup_paid");
+  await hook({ id: "evt_paid_1", type: "checkout.session.completed", data: { object: session } });
+  assert.equal(await fnCount("s_sup_paid"), before + 1);
+  await hook({ id: "evt_paid_1", type: "checkout.session.completed", data: { object: session } });
+  await hook({ id: "evt_paid_2", type: "checkout.session.async_payment_succeeded", data: { object: session } });
+  const st = await call(H.status, req({ method: "GET", query: { id: rec.id }, headers: { "x-forwarded-for": "10.9.8.2" } }));
+  assert.equal(st.body.status, "paid");
+  assert.equal(await fnCount("s_sup_paid"), before + 1);
+});
+await t("通知より先に状況の照会で支払いを拾ったときも1回だけ。あとから通知が来ても増えない", async () => {
+  const mk = await call(H.create, req({ body: SAMPLE, headers: { "x-forwarded-for": "10.9.8.3" } }));
+  const rec = await Store.getStore().get(mk.body.id);
+  fs1.pay(rec.sessionId);
+  const before = await fnCount("s_sup_paid");
+  const st = await call(H.status, req({ method: "GET", query: { id: rec.id }, headers: { "x-forwarded-for": "10.9.8.3" } }));
+  assert.equal(st.body.status, "paid");
+  assert.equal(await fnCount("s_sup_paid"), before + 1);
+  await call(H.status, req({ method: "GET", query: { id: rec.id }, headers: { "x-forwarded-for": "10.9.8.3" } }));
+  await hook({ id: "evt_paid_3", type: "checkout.session.completed", data: { object: fs1.sessions.get(rec.sessionId) } });
+  assert.equal(await fnCount("s_sup_paid"), before + 1);
+});
+await t("署名が不正な通知・金額の合わない通知では増えない", async () => {
+  const mk = await call(H.create, req({ body: SAMPLE, headers: { "x-forwarded-for": "10.9.8.4" } }));
+  const rec = await Store.getStore().get(mk.body.id);
+  fs1.pay(rec.sessionId);
+  const session = fs1.sessions.get(rec.sessionId);
+  const before = await fnCount("s_sup_paid");
+  await hook({ id: "evt_bad_1", type: "checkout.session.completed", data: { object: session } }, { sig: "forged" });
+  await hook({ id: "evt_bad_2", type: "checkout.session.completed", data: { object: { ...session, amount_total: 1 } } });
+  assert.equal(await fnCount("s_sup_paid"), before);
+});
+await t("有料プランの支払い完了は、通知のイベントIDにつき1回だけ s_pro_paid に数える", async () => {
+  const before = await fnCount("s_pro_paid");
+  const ev = { id: "evt_pro_1", type: "checkout.session.completed", data: { object: { id: "cs_sub_1", mode: "subscription", metadata: {}, customer: "cus_9" } } };
+  assert.equal((await hook(ev)).statusCode, 200);
+  assert.equal((await hook(ev)).statusCode, 200); // 再送
+  assert.equal(await fnCount("s_pro_paid"), before + 1);
+  // サブスクの作成・更新の通知や、監修の支払いは s_pro_paid に数えない
+  await hook({ id: "evt_pro_2", type: "customer.subscription.created", data: { object: { id: "sub_2", customer: "cus_9" } } });
+  assert.equal(await fnCount("s_pro_paid"), before + 1);
 });
 
 // ============================================================================

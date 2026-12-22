@@ -1,0 +1,650 @@
+// 利用状況の集計（回数だけ）の回帰テスト。
+//
+//   npm run test:funnel
+//
+// Upstash は実際には呼ばない（fetch を偽物に差し替える）。外部通信も費用もかからない。
+// 本番コードは ESM だが package.json は CJS 扱いなので、ソースを一時ディレクトリへ .mjs として
+// 展開してから読み込む（tests/supervise-request.test.mjs と同じ方法）。
+
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+
+const root = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
+const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "med-ad-funnel-test-"));
+
+const REDIS_VARS = ["UPSTASH_REDIS_REST_URL", "UPSTASH_REDIS_REST_TOKEN", "KV_REST_API_URL", "KV_REST_API_TOKEN",
+  "UPSTASH_REDIS_REST_KV_REST_API_URL", "UPSTASH_REDIS_REST_KV_REST_API_TOKEN"];
+// テスト用の値。本物の鍵の形に見えないよう、語をつないで作る（秘密情報の検査に掛けないため）
+const dummy = (...words) => words.join("-");
+process.env.APP_TOKEN_SECRET = dummy("unit", "check", "only", "value");
+process.env.SUPERVISE_ADMIN_TOKEN = dummy("unit", "check", "admin", "value");
+delete process.env.VERCEL_ENV;
+for (const k of REDIS_VARS) delete process.env[k];
+
+const LOCAL = ["supervise", "entitlement", "usage", "requestStore", "superviseRequest", "funnel", "track",
+  "failure", "engine", "stripe"];
+function stage(src, dest) {
+  let code = fs.readFileSync(path.join(root, src), "utf8");
+  code = code.replace(/from "((?:\.\.\/)*(?:\.\/)?(?:lib\/)?)(\w+)"/g, (m, _p, name) =>
+    LOCAL.includes(name) ? `from "./${name}.mjs"` : m);
+  fs.writeFileSync(path.join(tmp, dest), code);
+}
+for (const n of ["supervise", "entitlement", "usage", "requestStore", "superviseRequest", "funnel", "track", "failure"]) {
+  stage(`lib/${n}.js`, `${n}.mjs`);
+}
+// 診断APIの「数え方」だけを見るための代役（照合エンジンと Stripe は本物を読まない）
+fs.writeFileSync(path.join(tmp, "engine.mjs"),
+  "export const OUTPUT_SCHEMA = {}; export const RULE_VER = 'vT'; export const RULE_COUNT = 0;\n" +
+  "export function buildPrompt() { return { system: 's', user: 'u', matched: [], laws: [] }; }\n");
+fs.writeFileSync(path.join(tmp, "stripe.mjs"), "export function getStripe() { throw new Error('not used in this test'); }\n");
+stage("pages/api/ev.js", "h_ev.mjs");
+stage("pages/api/funnel.js", "h_funnel.mjs");
+stage("pages/api/diagnose.js", "h_diagnose.mjs");
+
+const load = (n) => import(pathToFileURL(path.join(tmp, `${n}.mjs`)).href);
+const F = await load("funnel");
+const T = await load("track");
+const R = await load("superviseRequest");
+const Store = await load("requestStore");
+const H = {
+  ev: (await load("h_ev")).default,
+  funnel: (await load("h_funnel")).default,
+  diagnose: (await load("h_diagnose")).default,
+};
+
+let pass = 0, fail = 0;
+const t = async (name, fn) => {
+  try { await fn(); pass++; console.log(`  ok   ${name}`); }
+  catch (e) { fail++; console.log(`  FAIL ${name}\n       ${e.message}`); }
+};
+const section = (s) => console.log(`\n[${s}]`);
+
+const at = (iso) => Date.parse(iso);
+const NOON = at("2026-12-22T03:00:00Z"); // 日本時間 12/22 12:00
+const get = async (store, key) => (await store.mget([key]))[0];
+
+function mockRes() {
+  return {
+    headers: {}, statusCode: null, body: undefined, ended: false,
+    setHeader(k, v) { this.headers[k] = v; },
+    status(c) { this.statusCode = c; return this; },
+    json(b) { this.body = b; return this; },
+    end() { this.ended = true; return this; },
+  };
+}
+const call = async (h, r) => { const res = mockRes(); await h(r, res); return res; };
+const evReq = (body, over = {}) => ({
+  method: "POST", headers: { "x-forwarded-for": "10.7.0.1", host: "radar.example", ...(over.headers || {}) },
+  body, query: {}, socket: {}, ...over, headers: { "x-forwarded-for": "10.7.0.1", host: "radar.example", ...(over.headers || {}) },
+});
+// ローカルのメモリ保存（getFunnelStore が返す実体）を毎回まっさらにする
+const freshGlobal = () => { delete globalThis.__madFunnelMemoryStore; return F.getFunnelStore(); };
+const today = F.jstDay();
+
+// ============================================================================
+section("名前と区分の一覧");
+await t("一覧に無い名前は数えない（キーを作らない）", async () => {
+  const store = F.createMemoryFunnelStore();
+  assert.deepEqual(F.keysFor("page_view", undefined, NOON), []);
+  assert.equal(await F.bump("page_view", undefined, { store, now: NOON }), false);
+  assert.equal(await F.bump("", undefined, { store, now: NOON }), false);
+  assert.equal(await F.bump(null, undefined, { store, now: NOON }), false);
+  assert.equal(await F.bump({ a: 1 }, undefined, { store, now: NOON }), false);
+});
+await t("オブジェクトが元から持つ名前（constructor・__proto__・toString）でも数えない", async () => {
+  const store = F.createMemoryFunnelStore();
+  for (const n of ["constructor", "__proto__", "toString", "hasOwnProperty"]) {
+    assert.equal(await F.bump(n, undefined, { store, now: NOON }), false, n);
+    assert.equal(F.isClientEvent(n), false, n);
+  }
+});
+await t("一覧にある名前は、名前のキーを1つ増やす", async () => {
+  const store = F.createMemoryFunnelStore();
+  assert.equal(await F.bump("dx_ok", undefined, { store, now: NOON }), true);
+  assert.equal(await F.bump("dx_ok", undefined, { store, now: NOON }), true);
+  assert.equal(await get(store, "mad:fn:2026-12-22:dx_ok"), 2);
+});
+await t("一覧にある区分は、名前の合計と区分の両方を増やす", async () => {
+  const store = F.createMemoryFunnelStore();
+  await F.bump("dx_fail", "timeout", { store, now: NOON });
+  assert.equal(await get(store, "mad:fn:2026-12-22:dx_fail"), 1);
+  assert.equal(await get(store, "mad:fn:2026-12-22:dx_fail:timeout"), 1);
+});
+await t("一覧に無い区分は区分だけ捨て、名前の合計には数える", async () => {
+  const store = F.createMemoryFunnelStore();
+  assert.deepEqual(F.keysFor("sup_pay_click", "footer", NOON), ["mad:fn:2026-12-22:sup_pay_click"]);
+  // ほかの出来事の区分を借りても通らない
+  assert.deepEqual(F.keysFor("sup_pay_click", "timeout", NOON), ["mad:fn:2026-12-22:sup_pay_click"]);
+  // 区分に原稿やメールのような文字列を入れてもキーにならない
+  assert.deepEqual(F.keysFor("dx_run", "someone@example.com", NOON), ["mad:fn:2026-12-22:dx_run"]);
+  assert.deepEqual(F.keysFor("dx_run", { x: 1 }, NOON), ["mad:fn:2026-12-22:dx_run"]);
+  await F.bump("sup_pay_click", "footer", { store, now: NOON });
+  assert.equal(await get(store, "mad:fn:2026-12-22:sup_pay_click"), 1);
+  assert.equal(await get(store, "mad:fn:2026-12-22:sup_pay_click:footer"), 0);
+});
+await t("サーバーだけが数える名前（s_ で始まる）は、画面から送れる一覧に入っていない", () => {
+  for (const n of Object.keys(F.SERVER_EVENTS)) {
+    assert.ok(n.startsWith("s_"), n);
+    assert.equal(F.isClientEvent(n), false, n);
+  }
+  for (const n of Object.keys(F.CLIENT_EVENTS)) assert.ok(!n.startsWith("s_"), n);
+});
+await t("キーに入るのは日付・名前・区分だけ（人や原稿に結びつく値の入る場所が無い）", () => {
+  const re = /^mad:fn:\d{4}-\d{2}-\d{2}:[a-z_]+(:[a-z0-9]+)?$/;
+  for (const [name, dims] of Object.entries({ ...F.CLIENT_EVENTS, ...F.SERVER_EVENTS })) {
+    for (const dim of [undefined, ...dims]) for (const k of F.keysFor(name, dim, NOON)) assert.match(k, re);
+  }
+});
+
+// ============================================================================
+section("日付は日本時間で切り替わる");
+await t("日本時間の23:59:59は当日、0:00:00は翌日", () => {
+  assert.equal(F.jstDay(at("2026-12-22T14:59:59Z")), "2026-12-22");
+  assert.equal(F.jstDay(at("2026-12-22T15:00:00Z")), "2026-12-23");
+});
+await t("年をまたぐ：UTCの12/31 15:00は日本の1/1", () => {
+  assert.equal(F.jstDay(at("2026-12-31T14:59:59Z")), "2026-12-31");
+  assert.equal(F.jstDay(at("2026-12-31T15:00:00Z")), "2027-01-01");
+});
+await t("同じ出来事でも、日付が変われば別のキーに数える", async () => {
+  const store = F.createMemoryFunnelStore();
+  await F.bump("s_dx_ok", undefined, { store, now: at("2026-12-22T14:59:59Z") });
+  await F.bump("s_dx_ok", undefined, { store, now: at("2026-12-22T15:00:00Z") });
+  assert.equal(await get(store, "mad:fn:2026-12-22:s_dx_ok"), 1);
+  assert.equal(await get(store, "mad:fn:2026-12-23:s_dx_ok"), 1);
+});
+
+// ============================================================================
+section("計測の失敗で本体を止めない");
+await t("保存先が使えないときは何もしない（例外を出さず false）", async () => {
+  assert.equal(await F.bump("dx_ok", undefined, { store: { backend: "none", available: () => false } }), false);
+});
+await t("保存先が例外を出しても、外へ出さず false", async () => {
+  const broken = { available: () => true, incr: async () => { throw new Error("upstash is down"); }, once: async () => { throw new Error("down"); } };
+  const quiet = console.error; console.error = () => {};
+  try {
+    assert.equal(await F.bump("dx_ok", undefined, { store: broken }), false);
+    assert.equal(await F.bumpOnce("evt_1", "s_pro_paid", undefined, { store: broken }), false);
+  } finally { console.error = quiet; }
+});
+await t("保存先が固まって返事をしなくても、待つのは決めた時間まで（本体を待たせない）", async () => {
+  const hung = { available: () => true, incr: () => new Promise(() => {}), once: () => new Promise(() => {}) };
+  const quiet = console.error; console.error = () => {};
+  try {
+    const t0 = Date.now();
+    assert.equal(await F.bump("s_dx_ok", undefined, { store: hung, timeoutMs: 40 }), false);
+    assert.equal(await F.bumpOnce("evt_hung", "s_pro_paid", undefined, { store: hung, timeoutMs: 40 }), false);
+    assert.ok(Date.now() - t0 < 1000, "待ちすぎ");
+    assert.ok(F.BUMP_TIMEOUT_MS <= 2000);
+  } finally { console.error = quiet; }
+});
+await t("Vercel 上で Upstash が無いときは数えない（メモリには数えない）", async () => {
+  process.env.VERCEL_ENV = "production";
+  try {
+    assert.equal(F.getFunnelStore().available(), false);
+    assert.equal(await F.bump("dx_ok"), false);
+  } finally { delete process.env.VERCEL_ENV; }
+});
+await t("保存期間は400日", async () => {
+  let seen = null;
+  const spy = { available: () => true, incr: async (_keys, ttl) => { seen = ttl; } };
+  await F.bump("dx_ok", undefined, { store: spy });
+  assert.equal(seen, 400 * 24 * 60 * 60);
+});
+
+// ============================================================================
+section("同じ印は1回だけ数える（Stripe の通知の再送）");
+await t("同じイベントIDは2回目から数えない。別のIDは数える", async () => {
+  const store = F.createMemoryFunnelStore();
+  assert.equal(await F.bumpOnce("evt_A", "s_pro_paid", undefined, { store, now: NOON }), true);
+  assert.equal(await F.bumpOnce("evt_A", "s_pro_paid", undefined, { store, now: NOON }), false);
+  assert.equal(await F.bumpOnce("evt_B", "s_pro_paid", undefined, { store, now: NOON }), true);
+  assert.equal(await get(store, "mad:fn:2026-12-22:s_pro_paid"), 2);
+});
+await t("印が空・名前が一覧に無いときは数えない", async () => {
+  const store = F.createMemoryFunnelStore();
+  assert.equal(await F.bumpOnce("", "s_pro_paid", undefined, { store }), false);
+  assert.equal(await F.bumpOnce("evt_C", "nope", undefined, { store }), false);
+});
+
+// ============================================================================
+section("支払い済みは、依頼1件につき1回だけ数える");
+const mkRecord = (id) => ({ id, status: "awaiting_payment", createdAt: new Date().toISOString(), sessionId: "cs_1", total: 11000, history: [] });
+await t("お支払い待ち→受付済みに変えた呼び出しでだけ onPaid が呼ばれる", async () => {
+  const store = Store.createMemoryStore();
+  await store.create(mkRecord("SV-AAAA-BBBB-CCCC"));
+  let n = 0;
+  const onPaid = () => { n++; };
+  assert.equal((await R.markPaid({ store, id: "SV-AAAA-BBBB-CCCC", sessionId: "cs_1", onPaid })).status, "paid");
+  assert.equal(n, 1);
+  await R.markPaid({ store, id: "SV-AAAA-BBBB-CCCC", sessionId: "cs_1", onPaid }); // 通知の再送
+  await R.markPaid({ store, id: "SV-AAAA-BBBB-CCCC", sessionId: "cs_1", onPaid }); // 状況画面からの照会
+  assert.equal(n, 1);
+});
+await t("依頼が無いときは呼ばれない。onPaid を渡さなくても動く", async () => {
+  const store = Store.createMemoryStore();
+  let n = 0;
+  assert.equal(await R.markPaid({ store, id: "SV-ZZZZ-ZZZZ-ZZZZ", onPaid: () => { n++; } }), null);
+  assert.equal(n, 0);
+  await store.create(mkRecord("SV-AAAA-BBBB-DDDD"));
+  assert.equal((await R.markPaid({ store, id: "SV-AAAA-BBBB-DDDD" })).status, "paid");
+});
+await t("onPaid が失敗しても、支払いの反映はそのまま成立する", async () => {
+  const store = Store.createMemoryStore();
+  await store.create(mkRecord("SV-AAAA-BBBB-EEEE"));
+  const quiet = console.error; console.error = () => {};
+  try {
+    const next = await R.markPaid({ store, id: "SV-AAAA-BBBB-EEEE", onPaid: async () => { throw new Error("counter down"); } });
+    assert.equal(next.status, "paid");
+  } finally { console.error = quiet; }
+  assert.equal((await store.get("SV-AAAA-BBBB-EEEE")).status, "paid");
+});
+await t("書き込みが競り負けてやり直したとき、相手が先に受付済みにしていれば呼ばれない", async () => {
+  // update が fn を2回呼ぶ保存先（1回目は競り負け、2回目は相手が書いた後の値）
+  const paid = { ...mkRecord("SV-AAAA-BBBB-FFFF"), status: "paid" };
+  const racy = {
+    async update(_id, fn) { fn(mkRecord("SV-AAAA-BBBB-FFFF")); return fn(paid); },
+  };
+  let n = 0;
+  await R.markPaid({ store: racy, id: "SV-AAAA-BBBB-FFFF", onPaid: () => { n++; } });
+  assert.equal(n, 0);
+});
+
+// ============================================================================
+section("集計を読む（日付×名前の表）");
+await t("直近N日を古い順に並べ、名前ごと・区分ごとの回数を返す", async () => {
+  const store = F.createMemoryFunnelStore();
+  const d = (iso) => ({ store, now: at(iso) });
+  await F.bump("s_dx_ok", undefined, d("2026-12-20T03:00:00Z"));
+  await F.bump("s_dx_ok", undefined, d("2026-12-22T03:00:00Z"));
+  await F.bump("s_dx_ok", undefined, d("2026-12-22T04:00:00Z"));
+  await F.bump("dx_fail", "busy", d("2026-12-21T03:00:00Z"));
+  await F.bump("s_dx_ok", undefined, d("2026-12-10T03:00:00Z")); // 範囲の外
+  const out = await F.readFunnel({ store, days: 3, now: NOON });
+  assert.deepEqual(out.days, ["2026-12-20", "2026-12-21", "2026-12-22"]);
+  assert.deepEqual(out.events.s_dx_ok.byDay, [1, 0, 2]);
+  assert.equal(out.events.s_dx_ok.total, 3);
+  assert.deepEqual(out.events.dx_fail.byDay, [0, 1, 0]);
+  assert.deepEqual(out.events.dx_fail.dims.busy.byDay, [0, 1, 0]);
+  assert.equal(out.events.dx_fail.dims.timeout.total, 0);
+  assert.equal(out.events.s_sup_paid.total, 0);
+});
+await t("表には一覧の名前がすべて載る（0回でも行がある）", async () => {
+  const out = await F.readFunnel({ store: F.createMemoryFunnelStore(), days: 1, now: NOON });
+  assert.deepEqual(Object.keys(out.events).sort(), Object.keys({ ...F.CLIENT_EVENTS, ...F.SERVER_EVENTS }).sort());
+});
+await t("日数は1〜92に収める。数字でなければ14", () => {
+  assert.equal(F.clampDays("30"), 30);
+  assert.equal(F.clampDays("0"), 14);
+  assert.equal(F.clampDays("-5"), 14);
+  assert.equal(F.clampDays("abc"), 14);
+  assert.equal(F.clampDays(undefined), 14);
+  assert.equal(F.clampDays("9999"), 92);
+});
+await t("診断→監修カード→依頼のボタン→依頼の作成→支払い の件数と割合", async () => {
+  const store = F.createMemoryFunnelStore();
+  const o = { store, now: NOON };
+  for (let i = 0; i < 40; i++) await F.bump("s_dx_ok", undefined, o);
+  for (let i = 0; i < 20; i++) await F.bump("sup_seen", undefined, o);
+  for (let i = 0; i < 3; i++) await F.bump("sup_pay_click", "card", o);
+  for (let i = 0; i < 1; i++) await F.bump("sup_mail_click", "card", o);
+  for (let i = 0; i < 2; i++) await F.bump("s_sup_created", undefined, o);
+  for (let i = 0; i < 1; i++) await F.bump("s_sup_paid", undefined, o);
+  const { funnel } = await F.readFunnel({ store, days: 1, now: NOON });
+  assert.deepEqual(funnel.map((s) => s.count), [40, 20, 4, 2, 1]);
+  assert.equal(funnel[0].ofPrev, null);
+  assert.equal(funnel[1].ofPrev, 0.5);
+  assert.equal(funnel[2].ofPrev, 0.2);
+  assert.equal(funnel[4].ofFirst, 1 / 40);
+});
+await t("前の段が0件なら割合は出さない（0で割らない）", async () => {
+  const { funnel } = await F.readFunnel({ store: F.createMemoryFunnelStore(), days: 1, now: NOON });
+  assert.ok(funnel.every((s) => s.ofPrev === null && s.ofFirst === null));
+});
+await t("保存先が使えなくても、0の表を返す", async () => {
+  const out = await F.readFunnel({ store: { backend: "none", available: () => false }, days: 2, now: NOON });
+  assert.equal(out.days.length, 2);
+  assert.equal(out.events.s_dx_ok.total, 0);
+});
+
+// ============================================================================
+section("Upstash に送る命令の形");
+await t("加算は1往復（EVAL・キーの数・キー・期限）、読むのは MGET、印は SET NX EX", async () => {
+  const data = new Map();
+  const ttl = new Map();
+  const commands = [];
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = async (_url, init) => {
+    const cmd = JSON.parse(init.body);
+    commands.push(cmd);
+    let result = null;
+    if (cmd[0] === "EVAL") {
+      const n = Number(cmd[2]);
+      const keys = cmd.slice(3, 3 + n);
+      for (const k of keys) {
+        const v = (data.get(k) || 0) + 1;
+        data.set(k, v);
+        if (v === 1) ttl.set(k, cmd[3 + n]);
+      }
+      result = n;
+    } else if (cmd[0] === "MGET") {
+      result = cmd.slice(1).map((k) => (data.has(k) ? String(data.get(k)) : null));
+    } else if (cmd[0] === "SET") {
+      if (data.has(cmd[1])) result = null; else { data.set(cmd[1], 1); result = "OK"; }
+    }
+    return { ok: true, json: async () => ({ result }) };
+  };
+  process.env.UPSTASH_REDIS_REST_URL = "https://fake.upstash.invalid";
+  process.env.UPSTASH_REDIS_REST_TOKEN = dummy("fake", "store", "value");
+  try {
+    const store = F.getFunnelStore();
+    assert.equal(store.backend, "redis");
+    assert.equal(await F.bump("sup_pay_click", "card", { now: NOON }), true);
+    assert.equal(await F.bump("sup_pay_click", "card", { now: NOON }), true);
+    const ev = commands.filter((c) => c[0] === "EVAL");
+    assert.equal(ev.length, 2);
+    assert.deepEqual(ev[0].slice(2), ["2", "mad:fn:2026-12-22:sup_pay_click", "mad:fn:2026-12-22:sup_pay_click:card", String(400 * 86400)]);
+    assert.equal(ttl.get("mad:fn:2026-12-22:sup_pay_click"), String(400 * 86400));
+    assert.equal(await F.bumpOnce("evt_R", "s_pro_paid", undefined, { now: NOON }), true);
+    assert.equal(await F.bumpOnce("evt_R", "s_pro_paid", undefined, { now: NOON }), false);
+    const set = commands.find((c) => c[0] === "SET");
+    assert.deepEqual(set, ["SET", "mad:fn:seen:evt_R", "1", "NX", "EX", String(30 * 86400)]);
+    const out = await F.readFunnel({ days: 92, now: NOON });
+    assert.equal(out.backend, "redis");
+    assert.equal(out.events.sup_pay_click.total, 2);
+    assert.equal(out.events.sup_pay_click.dims.card.total, 2);
+    assert.equal(out.events.s_pro_paid.total, 1);
+    const mgets = commands.filter((c) => c[0] === "MGET");
+    assert.ok(mgets.length > 1, "92日ぶんは分けて読む");
+    assert.ok(mgets.every((c) => c.length - 1 <= 400));
+  } finally {
+    globalThis.fetch = realFetch;
+    delete process.env.UPSTASH_REDIS_REST_URL;
+    delete process.env.UPSTASH_REDIS_REST_TOKEN;
+  }
+});
+
+// ============================================================================
+section("受け口 /api/ev");
+await t("一覧にある名前は 204 で数える", async () => {
+  const store = freshGlobal();
+  const res = await call(H.ev, evReq({ name: "sup_pay_click", dim: "card" }));
+  assert.equal(res.statusCode, 204);
+  assert.ok(res.ended);
+  assert.equal(res.body, undefined);
+  assert.equal(await get(store, `mad:fn:${today}:sup_pay_click`), 1);
+  assert.equal(await get(store, `mad:fn:${today}:sup_pay_click:card`), 1);
+});
+await t("一覧に無い名前・サーバーだけの名前は 204 で捨てる", async () => {
+  const store = freshGlobal();
+  for (const body of [{ name: "evil" }, { name: "s_sup_paid" }, { name: "s_dx_ok" }, {}, { name: 123 }, { name: ["dx_ok"] }, null]) {
+    const res = await call(H.ev, evReq(body, { headers: { "x-forwarded-for": "10.7.1.1" } }));
+    assert.equal(res.statusCode, 204);
+  }
+  const out = await F.readFunnel({ store, days: 1 });
+  assert.equal(Object.values(out.events).reduce((s, e) => s + e.total, 0), 0);
+});
+await t("本文が文字列で届いても読める（sendBeacon が text/plain で送る環境）", async () => {
+  const store = freshGlobal();
+  await call(H.ev, evReq(JSON.stringify({ name: "pdf_save" }), { headers: { "x-forwarded-for": "10.7.2.1" } }));
+  await call(H.ev, evReq("not json", { headers: { "x-forwarded-for": "10.7.2.1" } }));
+  await call(H.ev, evReq("x".repeat(5000), { headers: { "x-forwarded-for": "10.7.2.1" } }));
+  assert.equal(await get(store, `mad:fn:${today}:pdf_save`), 1);
+});
+await t("POST 以外は 405", async () => {
+  const res = await call(H.ev, evReq({ name: "dx_ok" }, { method: "GET" }));
+  assert.equal(res.statusCode, 405);
+});
+await t("よそのサイトから送られたもの（Origin のホストが違う）は数えない。同じホストは数える", async () => {
+  const store = freshGlobal();
+  await call(H.ev, evReq({ name: "dx_ok" }, { headers: { "x-forwarded-for": "10.7.3.1", origin: "https://evil.example" } }));
+  await call(H.ev, evReq({ name: "dx_ok" }, { headers: { "x-forwarded-for": "10.7.3.1", origin: "not a url" } }));
+  assert.equal(await get(store, `mad:fn:${today}:dx_ok`), 0);
+  await call(H.ev, evReq({ name: "dx_ok" }, { headers: { "x-forwarded-for": "10.7.3.1", origin: "https://radar.example" } }));
+  assert.equal(await get(store, `mad:fn:${today}:dx_ok`), 1);
+});
+await t("同じIPからは1時間に120回まで数える。別のIPは別枠", async () => {
+  const store = freshGlobal();
+  for (let i = 0; i < 125; i++) {
+    const res = await call(H.ev, evReq({ name: "dx_run", dim: "n1" }, { headers: { "x-forwarded-for": "10.7.4.1" } }));
+    assert.equal(res.statusCode, 204);
+  }
+  assert.equal(await get(store, `mad:fn:${today}:dx_run`), 120);
+  await call(H.ev, evReq({ name: "dx_run", dim: "n1" }, { headers: { "x-forwarded-for": "10.7.4.2" } }));
+  assert.equal(await get(store, `mad:fn:${today}:dx_run`), 121);
+});
+await t("APP_TOKEN_SECRET が無いときは数えず、204 を返す（落ちない）", async () => {
+  const store = freshGlobal();
+  const keep = process.env.APP_TOKEN_SECRET;
+  delete process.env.APP_TOKEN_SECRET;
+  try {
+    const res = await call(H.ev, evReq({ name: "dx_ok" }, { headers: { "x-forwarded-for": "10.7.5.1" } }));
+    assert.equal(res.statusCode, 204);
+  } finally { process.env.APP_TOKEN_SECRET = keep; }
+  assert.equal(await get(store, `mad:fn:${today}:dx_ok`), 0);
+});
+await t("保存先が無い（Vercel 上で Upstash なし）ときも 204", async () => {
+  process.env.VERCEL_ENV = "production";
+  try {
+    const res = await call(H.ev, evReq({ name: "dx_ok" }, { headers: { "x-forwarded-for": "10.7.6.1" } }));
+    assert.equal(res.statusCode, 204);
+  } finally { delete process.env.VERCEL_ENV; }
+});
+await t("応答に回数や内部の情報を載せない（本文なし・キャッシュさせない）", async () => {
+  freshGlobal();
+  const res = await call(H.ev, evReq({ name: "dx_ok" }, { headers: { "x-forwarded-for": "10.7.7.1" } }));
+  assert.equal(res.body, undefined);
+  assert.equal(res.headers["Cache-Control"], "no-store");
+});
+
+// ============================================================================
+section("診断API：成功と失敗をサーバーが数える");
+// AI の呼び出しは偽物に差し替える（外へは出ない）。
+const realFetchDx = globalThis.fetch;
+const aiAnswer = { mode: "ok" };
+const fakeAi = async () => {
+  if (aiAnswer.mode === "throw") throw new Error("socket hang up");
+  if (aiAnswer.mode === "abort") { const e = new Error("aborted"); e.name = "AbortError"; throw e; }
+  if (aiAnswer.mode === "http") return { ok: false, status: aiAnswer.status, json: async () => ({ error: { message: "upstream" } }) };
+  if (aiAnswer.mode === "refusal") return { ok: true, status: 200, json: async () => ({ stop_reason: "refusal", content: [] }) };
+  if (aiAnswer.mode === "broken") return { ok: true, status: 200, json: async () => ({ content: [{ type: "text", text: "{not json" }] }) };
+  return { ok: true, status: 200, json: async () => ({ model: "m", content: [{ type: "text", text: JSON.stringify({ final_judgment: "要修正" }) }] }) };
+};
+let dxIp = 0;
+const dx = async (mode, { body = { text: "見本の広告文" }, status, ip, cookie } = {}) => {
+  aiAnswer.mode = mode; aiAnswer.status = status;
+  const quiet = console.error; console.error = () => {};
+  globalThis.fetch = fakeAi;
+  try {
+    return await call(H.diagnose, {
+      method: "POST", body, query: {}, socket: {},
+      headers: {
+        "x-forwarded-for": ip || `10.6.${Math.floor(dxIp / 200)}.${(dxIp++ % 200) + 1}`,
+        ...(cookie ? { cookie } : {}),
+      },
+    });
+  } finally { globalThis.fetch = realFetchDx; console.error = quiet; }
+};
+const dxCounts = async (store) => {
+  const { events } = await F.readFunnel({ store, days: 1 });
+  const fails = Object.fromEntries(Object.entries(events.s_dx_fail.dims).filter(([, v]) => v.total).map(([k, v]) => [k, v.total]));
+  return { ok: events.s_dx_ok.total, fail: events.s_dx_fail.total, fails };
+};
+process.env.ANTHROPIC_API_KEY = dummy("fake", "ai", "value");
+await t("結果を返したら s_dx_ok が1増える（失敗の数は増えない）", async () => {
+  const store = freshGlobal();
+  const res = await dx("ok");
+  assert.equal(res.statusCode, 200);
+  assert.equal(res.body.analysis.final_judgment, "要修正");
+  assert.deepEqual(await dxCounts(store), { ok: 1, fail: 0, fails: {} });
+});
+await t("失敗は、画面と同じ分類で s_dx_fail に数える（成功の数は増えない）", async () => {
+  const store = freshGlobal();
+  assert.equal((await dx("ok", { body: { text: "" } })).statusCode, 400);          // 入力
+  assert.equal((await dx("http", { status: 429 })).statusCode, 429);               // 混雑
+  assert.equal((await dx("http", { status: 529 })).statusCode, 529);               // 相手側の障害
+  assert.equal((await dx("refusal")).statusCode, 422);                             // 対象外
+  assert.equal((await dx("broken")).statusCode, 502);                              // 応答が読めない
+  assert.equal((await dx("abort")).statusCode, 504);                               // 時間切れ
+  assert.equal((await dx("throw")).statusCode, 500);                               // その他
+  const c = await dxCounts(store);
+  assert.equal(c.ok, 0);
+  assert.equal(c.fail, 7);
+  assert.deepEqual(c.fails, { busy: 1, refused: 1, timeout: 1, parse: 1, input: 1, system: 2 });
+});
+await t("無料枠を使い切ったあとの診断は limit に数える", async () => {
+  const store = freshGlobal();
+  const ip = "10.6.250.1";
+  // 同じ訪問者として続けて診断する（1回目に配られた Cookie を持ち回る）
+  const first = await dx("ok", { ip });
+  assert.equal(first.statusCode, 200);
+  const cookie = String(first.headers["Set-Cookie"]).split(";")[0];
+  let last = first;
+  let okCount = 1;
+  for (let i = 0; i < 8; i++) {
+    last = await dx("ok", { ip, cookie });
+    if (last.statusCode !== 200) break;
+    okCount++;
+  }
+  assert.equal(okCount, 5);
+  assert.equal(last.statusCode, 402);
+  assert.deepEqual(await dxCounts(store), { ok: 5, fail: 1, fails: { limit: 1 } });
+});
+await t("鍵が未設定（503）は config に数える", async () => {
+  const store = freshGlobal();
+  const keep = process.env.APP_TOKEN_SECRET;
+  delete process.env.APP_TOKEN_SECRET;
+  try { assert.equal((await dx("ok")).statusCode, 503); } finally { process.env.APP_TOKEN_SECRET = keep; }
+  assert.deepEqual((await dxCounts(store)).fails, { config: 1 });
+});
+await t("集計の保存先が壊れていても、診断は結果を返す", async () => {
+  globalThis.__madFunnelMemoryStore = {
+    backend: "memory", available: () => true,
+    incr: async () => { throw new Error("counter is down"); },
+    mget: async (keys) => keys.map(() => 0),
+  };
+  try {
+    const res = await dx("ok");
+    assert.equal(res.statusCode, 200);
+    assert.equal(res.body.analysis.final_judgment, "要修正");
+    assert.equal((await dx("http", { status: 429 })).statusCode, 429);
+  } finally { delete globalThis.__madFunnelMemoryStore; }
+});
+await t("集計の保存先が固まっていても、診断は決めた時間のうちに結果を返す", async () => {
+  globalThis.__madFunnelMemoryStore = { backend: "memory", available: () => true, incr: () => new Promise(() => {}), mget: async (k) => k.map(() => 0) };
+  try {
+    const t0 = Date.now();
+    const res = await dx("ok");
+    assert.equal(res.statusCode, 200);
+    assert.ok(Date.now() - t0 < F.BUMP_TIMEOUT_MS + 1500, "待ちすぎ");
+  } finally { delete globalThis.__madFunnelMemoryStore; }
+});
+delete process.env.ANTHROPIC_API_KEY;
+
+// ============================================================================
+section("読む口 /api/funnel");
+const adminReq = (over = {}) => ({
+  method: "GET", query: {}, socket: {},
+  headers: { "x-forwarded-for": "10.8.0.1", authorization: `Bearer ${process.env.SUPERVISE_ADMIN_TOKEN}` },
+  ...over,
+});
+await t("正しいトークンで、日付×名前の表と段ごとの件数が返る", async () => {
+  const store = freshGlobal();
+  await F.bump("s_dx_ok", undefined, { store });
+  const res = await call(H.funnel, adminReq({ query: { days: "3" } }));
+  assert.equal(res.statusCode, 200);
+  assert.equal(res.body.days.length, 3);
+  assert.equal(res.body.events.s_dx_ok.total, 1);
+  assert.equal(res.body.funnel[0].count, 1);
+  assert.equal(res.headers["Cache-Control"], "no-store");
+});
+await t("トークンが違う・無いときは 401（表は返さない）", async () => {
+  const bad = await call(H.funnel, adminReq({ headers: { "x-forwarded-for": "10.8.1.1", authorization: "Bearer wrong" } }));
+  assert.equal(bad.statusCode, 401);
+  assert.equal(bad.body.events, undefined);
+  const none = await call(H.funnel, adminReq({ headers: { "x-forwarded-for": "10.8.1.2" } }));
+  assert.equal(none.statusCode, 401);
+});
+await t("トークンの総当たりは10分に10回まで。超えたら 429", async () => {
+  let last;
+  for (let i = 0; i < 11; i++) {
+    last = await call(H.funnel, adminReq({ headers: { "x-forwarded-for": "10.8.2.1", authorization: `Bearer guess-${i}` } }));
+  }
+  assert.equal(last.statusCode, 429);
+});
+await t("SUPERVISE_ADMIN_TOKEN が未設定なら止まる（503）", async () => {
+  const keep = process.env.SUPERVISE_ADMIN_TOKEN;
+  delete process.env.SUPERVISE_ADMIN_TOKEN;
+  try {
+    const res = await call(H.funnel, adminReq({ headers: { "x-forwarded-for": "10.8.3.1", authorization: `Bearer ${keep}` } }));
+    assert.equal(res.statusCode, 503);
+    assert.equal(res.body.events, undefined);
+  } finally { process.env.SUPERVISE_ADMIN_TOKEN = keep; }
+});
+await t("GET 以外は 405", async () => {
+  const res = await call(H.funnel, adminReq({ method: "POST" }));
+  assert.equal(res.statusCode, 405);
+});
+
+// ============================================================================
+section("画面側の送信（lib/track.js）");
+await t("サーバー側の描画（window なし）では何もしない", () => {
+  assert.equal(typeof globalThis.window, "undefined");
+  T.track("dx_ok"); // 例外が出なければよい
+});
+await t("sendBeacon があればそれで送る。本文は名前と区分だけ", async () => {
+  const sent = [];
+  globalThis.window = {};
+  const nav = { sendBeacon: (url, blob) => { sent.push([url, blob]); return true; } };
+  Object.defineProperty(globalThis, "navigator", { value: nav, configurable: true });
+  try {
+    T.track("sup_pay_click", "card");
+    assert.equal(sent.length, 1);
+    assert.equal(sent[0][0], "/api/ev");
+    assert.equal(sent[0][1].type, "application/json");
+    assert.deepEqual(JSON.parse(await sent[0][1].text()), { name: "sup_pay_click", dim: "card" });
+    T.track("dx_ok");
+    assert.deepEqual(JSON.parse(await sent[1][1].text()), { name: "dx_ok" });
+  } finally { delete globalThis.window; delete globalThis.navigator; }
+});
+await t("sendBeacon が無い・断られたときは fetch（keepalive）で送る", async () => {
+  const calls = [];
+  const realFetch = globalThis.fetch;
+  globalThis.window = {};
+  Object.defineProperty(globalThis, "navigator", { value: { sendBeacon: () => false }, configurable: true });
+  globalThis.fetch = (url, init) => { calls.push([url, init]); return Promise.resolve({ ok: true }); };
+  try {
+    T.track("pdf_save");
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0][1].keepalive, true);
+    assert.equal(calls[0][1].method, "POST");
+    assert.deepEqual(JSON.parse(calls[0][1].body), { name: "pdf_save" });
+  } finally { globalThis.fetch = realFetch; delete globalThis.window; delete globalThis.navigator; }
+});
+await t("送信が失敗しても例外を出さない（sendBeacon が投げる・fetch が失敗する）", async () => {
+  const realFetch = globalThis.fetch;
+  globalThis.window = {};
+  Object.defineProperty(globalThis, "navigator", { value: { sendBeacon: () => { throw new Error("blocked"); } }, configurable: true });
+  try {
+    T.track("dx_ok");
+    Object.defineProperty(globalThis, "navigator", { value: {}, configurable: true });
+    globalThis.fetch = () => Promise.reject(new Error("offline"));
+    T.track("dx_ok");
+    await new Promise((r) => setTimeout(r, 5)); // 握りつぶされた失敗が未処理の例外にならないこと
+  } finally { globalThis.fetch = realFetch; delete globalThis.window; delete globalThis.navigator; }
+});
+await t("何回目の診断かの区分：1〜5回目は n1〜n5、有料は pro", () => {
+  assert.equal(T.attemptDim(0, false), "n1");
+  assert.equal(T.attemptDim(4, false), "n5");
+  assert.equal(T.attemptDim(9, false), "n5");
+  assert.equal(T.attemptDim(undefined, false), "n1");
+  assert.equal(T.attemptDim(2, true), "pro");
+  for (const d of ["n1", "n5", "pro"]) assert.ok(F.CLIENT_EVENTS.dx_run.includes(d));
+});
+
+console.log(`\n=== pass ${pass} / fail ${fail} ===`);
+fs.rmSync(tmp, { recursive: true, force: true });
+process.exit(fail ? 1 : 0);

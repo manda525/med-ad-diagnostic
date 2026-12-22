@@ -1,6 +1,7 @@
 import { getStripe } from "../../lib/stripe";
 import { getStore } from "../../lib/requestStore";
 import { handlePaidSession } from "../../lib/superviseRequest";
+import { bump, bumpOnce } from "../../lib/funnel";
 
 export const config = { api: { bodyParser: false } };
 
@@ -39,7 +40,8 @@ export default async function handler(req, res) {
     const session = event.data.object;
     if (session.metadata && session.metadata.kind === "supervise") {
       try {
-        const r = await handlePaidSession({ store: getStore(), session });
+        // 支払い済みに変わったときだけ1回数える（利用状況の集計。通知が再送されても増えない）
+        const r = await handlePaidSession({ store: getStore(), session, onPaid: () => bump("s_sup_paid") });
         if (!r.ok) console.error("[webhook] supervise payment not applied:", r.reason, r.id || "");
       } catch (e) {
         console.error("[webhook] supervise payment store error:", e.message);
@@ -47,6 +49,11 @@ export default async function handler(req, res) {
       }
       return res.status(200).json({ received: true });
     }
+  }
+
+  // 有料プラン（サブスク）の支払い。通知は再送されることがあるので、イベントIDにつき1回だけ数える。
+  if (event.type === "checkout.session.completed" && event.data.object && event.data.object.mode === "subscription") {
+    await bumpOnce(event.id, "s_pro_paid");
   }
 
   switch (event.type) {

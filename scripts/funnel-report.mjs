@@ -1,0 +1,105 @@
+#!/usr/bin/env node
+// 利用状況の集計を読む（運営用）。診断→監修カード→依頼→支払いが、何件ずつ進んだか。
+//
+//   SUPERVISE_ADMIN_TOKEN=... node scripts/funnel-report.mjs            直近14日
+//   SUPERVISE_ADMIN_TOKEN=... node scripts/funnel-report.mjs --days 30
+//   SUPERVISE_ADMIN_TOKEN=... node scripts/funnel-report.mjs --daily    日ごとの表も出す
+//   SUPERVISE_ADMIN_TOKEN=... node scripts/funnel-report.mjs --json     そのままのJSON
+//
+// 数えているのは回数だけ（名前の一覧は lib/funnel.js）。「s_」で始まるものはサーバーが数えた値で、こちらが正。
+// トークンは環境変数でだけ受け取る（コマンド履歴に残さないため）。接続先は --base で変える。既定は本番。
+
+const args = process.argv.slice(2);
+
+function takeFlag(name) {
+  const i = args.indexOf(`--${name}`);
+  if (i === -1) return undefined;
+  const v = args[i + 1];
+  args.splice(i, 2);
+  return v;
+}
+function takeSwitch(name) {
+  const i = args.indexOf(`--${name}`);
+  if (i === -1) return false;
+  args.splice(i, 1);
+  return true;
+}
+
+const base = (takeFlag("base") || process.env.SUPERVISE_BASE_URL || "https://med-ad-diagnostic.vercel.app").replace(/\/$/, "");
+const days = parseInt(takeFlag("days") || "14", 10) || 14;
+const daily = takeSwitch("daily");
+const asJson = takeSwitch("json");
+const token = process.env.SUPERVISE_ADMIN_TOKEN;
+
+if (!token) {
+  console.error("SUPERVISE_ADMIN_TOKEN が設定されていません。");
+  process.exit(1);
+}
+
+const res = await fetch(`${base}/api/funnel?days=${days}`, { headers: { Authorization: `Bearer ${token}` } });
+const body = await res.json().catch(() => ({}));
+if (!res.ok) {
+  console.error(`失敗 (${res.status}): ${body.error || res.statusText}`);
+  process.exit(2);
+}
+if (asJson) {
+  console.log(JSON.stringify(body, null, 2));
+  process.exit(0);
+}
+
+const LABEL = {
+  dx_run: "診断を実行（押した）",
+  dx_ok: "結果が出た（画面）",
+  dx_fail: "診断できなかった（画面）",
+  guide_shown: "3回目以降の案内が出た",
+  limit_shown: "上限のお知らせが出た",
+  sup_seen: "監修カードが画面に入った",
+  sup_pay_click: "「依頼してお支払いへ」",
+  sup_mail_click: "「支払いは後で（メール）」",
+  sup_resume_click: "支払いを開き直した（画面）",
+  consult_open: "ナビの「監修相談」を開いた",
+  consult_mail_click: "無料相談・メールで相談",
+  line_click: "LINE",
+  pro_click: "有料プランのボタン",
+  hist_open: "履歴へ移動",
+  hist_restore: "履歴から戻した",
+  pdf_save: "PDFで保存",
+  s_dx_ok: "診断できた（サーバー）",
+  s_dx_fail: "診断の失敗（サーバー）",
+  s_sup_created: "依頼を作った（サーバー）",
+  s_sup_resume: "支払いを開き直した（サーバー）",
+  s_sup_paid: "監修の支払い済み（サーバー）",
+  s_pro_checkout: "有料プランの支払い画面（サーバー）",
+  s_pro_paid: "有料プランの支払い済み（サーバー）",
+};
+
+// 全角を2桁ぶんとして幅をそろえる
+const width = (s) => [...String(s)].reduce((n, ch) => n + (ch.charCodeAt(0) > 0xff ? 2 : 1), 0);
+const padEnd = (s, n) => String(s) + " ".repeat(Math.max(0, n - width(s)));
+const padStart = (s, n) => " ".repeat(Math.max(0, n - width(s))) + String(s);
+const pct = (v) => (v == null ? "―" : `${(v * 100).toFixed(1)}%`);
+
+const { days: dayList, events, funnel } = body;
+console.log(`薬機レーダー 利用状況（${dayList[0]} 〜 ${dayList[dayList.length - 1]}・${dayList.length}日・日本時間）\n`);
+
+console.log("診断から支払いまで");
+for (const step of funnel) {
+  console.log(`  ${padEnd(step.label, 44)} ${padStart(step.count, 6)}   前の段の ${padStart(pct(step.ofPrev), 6)}   診断の ${padStart(pct(step.ofFirst), 6)}`);
+}
+
+console.log("\n出来事ごとの回数");
+for (const [name, row] of Object.entries(events)) {
+  console.log(`  ${padEnd(LABEL[name] || name, 40)} ${padStart(row.total, 6)}   ${name}`);
+  for (const [dim, d] of Object.entries(row.dims)) {
+    if (d.total > 0) console.log(`      ${padEnd(dim, 36)} ${padStart(d.total, 6)}`);
+  }
+}
+
+if (daily) {
+  const names = Object.keys(events).filter((n) => events[n].total > 0);
+  console.log("\n日ごと（回数が0でないものだけ）");
+  console.log(`  ${padEnd("日付", 12)}${names.map((n) => padStart(n, 16)).join("")}`);
+  dayList.forEach((d, i) => {
+    console.log(`  ${padEnd(d, 12)}${names.map((n) => padStart(events[n].byDay[i], 16)).join("")}`);
+  });
+}

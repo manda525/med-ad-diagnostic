@@ -9,6 +9,7 @@ import {
   getStorage, readHistory, writeHistory, clearHistory, addEntry, removeEntry,
   buildDoneEntry, buildFailedEntry, entryToResult,
 } from "../lib/history";
+import { track, attemptDim } from "../lib/track";
 import { RADAR_CSS } from "./radarTheme";
 
 // ===== 定数 =====
@@ -120,6 +121,11 @@ export default function DiagnosticV2() {
   const resultRef = useRef(null);
   const inputRef = useRef(null);
   const historyRef = useRef(null);
+  // 利用状況の集計（回数だけ・lib/track.js）用。画面の見た目や動きには使わない。
+  const applyRef = useRef(null);       // 結果の下の監修カード
+  const freshResult = useRef(false);   // 表示中の結果が、いま診断したものか（履歴から戻したものは数えない）
+  const guideCounted = useRef(false);
+  const limitCounted = useRef(false);
 
   // 診断履歴。この端末のブラウザだけに保存する（lib/history.js）。サーバーには送らない。
   const [history, setHistory] = useState([]);
@@ -194,6 +200,7 @@ export default function DiagnosticV2() {
   }, [refreshUsage]);
 
   const startCheckout = useCallback(async (plan) => {
+    track("pro_click", "top"); // ボタンは2026-09-24から画面に出していない（戻したときに数えられるよう残す）
     setErr(""); setCheckoutLoading(plan);
     try {
       const r = await fetch("/api/checkout", {
@@ -254,12 +261,14 @@ export default function DiagnosticV2() {
 
   const run = useCallback(async () => {
     if (!canRun) return;
+    track("dx_run", attemptDim(usageCount, isPro));
     setLoading(true); setRes(null); setErr(""); setFailure(null);
     setStepMsg(`法令DB ${stats.law_count}件・ルール${stats.rule_version}（${stats.rule_count}件）から適用範囲を特定中...`);
     const context = { industry, sub, media, clientIndustry, clientSub };
     // 失敗の表示と、履歴への記録。サーバーが失敗を返したときは利用回数は減っていない
     // （診断APIが枠の予約を戻す）。通信が途切れたときだけは断定できない。→ lib/failure.js
     const failWith = (info) => {
+      track("dx_fail", info.kind);
       setFailure(info);
       if (RECORDED_FAILURE_KINDS.has(info.kind)) {
         setHistory((prev) => writeHistory(getStorage(), addEntry(prev, buildFailedEntry({ context, text, failure: info }))));
@@ -285,6 +294,8 @@ export default function DiagnosticV2() {
       }
       if (!r.ok) { failWith(classifyFailure({ status: r.status, message: data.error })); return; }
       if (!data.analysis) { failWith(classifyFailure({ status: 502 })); return; }
+      freshResult.current = true;
+      track("dx_ok");
       setRes(data);
       setResultAt(new Date().toISOString());
       setHistory((prev) => writeHistory(getStorage(), addEntry(prev, buildDoneEntry({ context, text, result: data }))));
@@ -295,10 +306,12 @@ export default function DiagnosticV2() {
     } finally {
       setLoading(false); setStepMsg("");
     }
-  }, [canRun, text, industry, sub, media, clientIndustry, clientSub, refreshUsage]);
+  }, [canRun, text, industry, sub, media, clientIndustry, clientSub, refreshUsage, usageCount, isPro]);
 
   // 履歴から入力を戻す。結果があるものは結果も戻す。診断はし直さない（回数を使わない）。
   const restoreEntry = useCallback((entry, withResult) => {
+    track("hist_restore", withResult ? "result" : "input");
+    freshResult.current = false;
     setManualPick(true);
     setIndustry(entry.industry); setSub(entry.sub); setMedia(entry.media);
     setClientIndustry(entry.clientIndustry); setClientSub(entry.clientSub);
@@ -329,6 +342,7 @@ export default function DiagnosticV2() {
   // 既定のファイル名がタイトルになるため、印刷の間だけタイトルを差し替える。
   const savePdf = useCallback(() => {
     if (typeof window === "undefined") return;
+    track("pdf_save");
     const d = new Date();
     const p = (n) => String(n).padStart(2, "0");
     const prev = document.title;
@@ -403,6 +417,7 @@ export default function DiagnosticV2() {
   const handleSuperviseApply = useCallback(
     async (e) => {
       e.preventDefault();
+      track("sup_mail_click", "card");
       let ok = false;
       try {
         if (navigator.clipboard && window.isSecureContext) {
@@ -427,6 +442,7 @@ export default function DiagnosticV2() {
   // 支払い画面へ移ると画面の状態が消えるので、原稿は依頼IDとひも付けて端末にだけ残す。
   const handleSuperviseCheckout = useCallback(async () => {
     if (!superviseMeta || supBusy) return;
+    track("sup_pay_click", "card");
     setSupBusy(true);
     setSupError("");
     try {
@@ -461,6 +477,40 @@ export default function DiagnosticV2() {
     }
   }, [superviseMeta, supBusy, text]);
 
+  // ---- 利用状況の集計（回数だけ）。表示されたことを1回ずつ数える ----
+  const hasResult = !!res?.analysis;
+  // 3回目以降の案内（LINE）が出た
+  useEffect(() => {
+    if (hasResult && isOverFreeLimit && !isOverHardLimit && !guideCounted.current) {
+      guideCounted.current = true;
+      track("guide_shown");
+    }
+  }, [hasResult, isOverFreeLimit, isOverHardLimit]);
+  // 上限のお知らせが出た
+  useEffect(() => {
+    if (isOverHardLimit && !limitCounted.current) {
+      limitCounted.current = true;
+      track("limit_shown");
+    }
+  }, [isOverHardLimit]);
+  // いま診断した結果で、監修カードが画面に入った（履歴から戻した結果は数えない）
+  useEffect(() => {
+    if (!res?.analysis || !freshResult.current) return undefined;
+    const el = applyRef.current;
+    if (!el || typeof IntersectionObserver === "undefined") return undefined;
+    const io = new IntersectionObserver((entries) => {
+      if (entries.some((en) => en.isIntersecting)) {
+        io.disconnect();
+        if (freshResult.current) {
+          freshResult.current = false;
+          track("sup_seen");
+        }
+      }
+    }, { threshold: 0.35 });
+    io.observe(el);
+    return () => io.disconnect();
+  }, [res]);
+
   const remaining = Math.max(0, HARD_LIMIT - usageCount);
   const consultMailto = `mailto:${CONTACT_EMAIL}?subject=広告診断・監修相談&body=【ご相談内容】%0A%0A【業種・商材】%0A%0A【広告媒体】%0A%0A【ご予算】`;
 
@@ -484,7 +534,7 @@ export default function DiagnosticV2() {
             <a className="navlink" href="/consult">監修サービスのご案内</a>
             <a className="navlink" href="/household">世帯の医療費計算機（無料）</a>
             <button type="button" className="btn btn-fill btn-sm" aria-expanded={showContact} aria-controls="v2-contact"
-              onClick={() => setShowContact(!showContact)}>
+              onClick={() => { if (!showContact) track("consult_open", "header"); setShowContact(!showContact); }}>
               監修相談
             </button>
           </nav>
@@ -530,7 +580,7 @@ export default function DiagnosticV2() {
                 </p>
                 <p className="blk-p"><a className="more" href="/consult">監修サービスの詳細を見る <Arw /></a></p>
                 <div className="acts">
-                  <a className="btn btn-rule btn-sm" href={consultMailto}>メールで相談</a>
+                  <a className="btn btn-rule btn-sm" href={consultMailto} onClick={() => track("consult_mail_click", "header")}>メールで相談</a>
                   <a className="btn btn-rule btn-sm" href="https://x.com/Pharma_Ad_Lab" target="_blank" rel="noopener noreferrer">X DMで相談</a>
                   <a className="btn btn-rule btn-sm" href="https://note.com/med_ad_consult" target="_blank" rel="noopener noreferrer">note</a>
                 </div>
@@ -545,7 +595,7 @@ export default function DiagnosticV2() {
                   入稿が近い原稿は、薬剤師・薬機法管理者が人の目で確定させます。3円/文字（最低1万円）、1営業日以内に返信します。
                 </p>
                 <div className="acts">
-                  <a className="btn btn-fill btn-sm" href={`mailto:${CONTACT_EMAIL}?subject=広告監修の申込&body=【原稿】%0A%0A【業種・商材】%0A%0A【広告媒体】%0A%0A【入稿予定日】`}>
+                  <a className="btn btn-fill btn-sm" onClick={() => track("sup_mail_click", "limit")} href={`mailto:${CONTACT_EMAIL}?subject=広告監修の申込&body=【原稿】%0A%0A【業種・商材】%0A%0A【広告媒体】%0A%0A【入稿予定日】`}>
                     薬剤師の監修に出す
                   </a>
                   <a className="more" href="/consult">監修サービスの詳細 <Arw /></a>
@@ -561,7 +611,7 @@ export default function DiagnosticV2() {
                   {isPro ? "✓ Pro（無制限）" : <>無料・本日あと <span className="num">{remaining}/{HARD_LIMIT}</span>回</>}
                   {isPro && <button type="button" className="link-btn" onClick={openPortal}>支払い・解約</button>}
                   {history.length > 0 && (
-                    <button type="button" className="link-btn" onClick={() => historyRef.current?.scrollIntoView({ behavior: "smooth", block: "start" })}>
+                    <button type="button" className="link-btn" onClick={() => { track("hist_open"); historyRef.current?.scrollIntoView({ behavior: "smooth", block: "start" }); }}>
                       履歴 <span className="num">{history.length}</span>件
                     </button>
                   )}
@@ -917,7 +967,7 @@ export default function DiagnosticV2() {
                     <p className="blk-p">
                       無料診断は本日あと{remaining}回（24時間で復活）。広告監修のご相談もLINEからどうぞ。
                     </p>
-                    <a className="btn btn-sm btn-line" href={LINE_URL} target="_blank" rel="noopener noreferrer">
+                    <a className="btn btn-sm btn-line" href={LINE_URL} target="_blank" rel="noopener noreferrer" onClick={() => track("line_click", "guide")}>
                       LINE公式アカウントを登録
                     </a>
                   </div>
@@ -930,7 +980,7 @@ export default function DiagnosticV2() {
                   </p>
                 </div>
                 {/* 有料監修の申込（診断内容から見積を確定して構造化して送る） */}
-                <div className="blk apply no-print">
+                <div ref={applyRef} className="blk apply no-print">
                   <p className="apply-h">この診断を、薬剤師の監修で確定させる</p>
                   <p className="blk-p">
                     AIの一次診断は参考情報です。掲載可否の確定と修正文の納品は、薬剤師・薬機法管理者による監修で行います。
@@ -963,7 +1013,7 @@ export default function DiagnosticV2() {
                     <a className="btn btn-rule btn-sm" href={superviseMailto} onClick={handleSuperviseApply}>
                       支払いは後で（メールで申し込む）
                     </a>
-                    <a className="btn btn-rule btn-sm" href={consultMailto}>
+                    <a className="btn btn-rule btn-sm" href={consultMailto} onClick={() => track("consult_mail_click", "card")}>
                       まずは無料で相談する
                     </a>
                   </div>

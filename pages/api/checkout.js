@@ -1,5 +1,6 @@
 import { getStripe } from "../../lib/stripe";
 import { getBaseUrl } from "../../lib/baseUrl";
+import { bump } from "../../lib/funnel";
 
 const PRICE_BY_PLAN = {
   individual: process.env.STRIPE_PRICE_INDIVIDUAL,
@@ -41,6 +42,7 @@ export default async function handler(req, res) {
       allow_promotion_codes: true,
       locale: "ja",
     });
+    await bump("s_pro_checkout", plan); // 利用状況の集計（回数だけ）
     return res.status(200).json({ url: session.url });
   } catch (e) {
     console.error("checkout error:", e);
